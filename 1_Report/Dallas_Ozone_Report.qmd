@@ -1,0 +1,198 @@
+---
+title: "Does Today's Weather Help Forecast Tomorrow's Ozone? Evidence from Dallas, Texas"
+subtitle: "ECO 4354/6354 Forecasting — Final Project"
+author: "Manuel Hernando Nova Fuentes and Minglei Li"
+date: last-modified
+date-format: "MMMM YYYY"
+abstract: |
+  Ground-level ozone in the Dallas–Fort Worth area regularly exceeds the federal standard, and public health warnings depend on forecasts made at least one day in advance. This paper asks whether observed weather improves statistical forecasts of daily ozone in the city of Dallas one to seven days ahead. Using EPA monitoring data from March 2016 to February 2025, we first show that seasonally adjusted ozone is a stationary first-order autoregressive process. We then add same-day temperature, dew point and relative humidity and evaluate all forecasts strictly out of sample. The resulting ARX model lowers the one-day-ahead root mean squared error by 1.9% relative to the autoregressive benchmark and by 12% relative to persistence, and it is significantly more accurate than every simple time-series alternative. More flexible models, including a random forest and forecast combinations, do not improve on it. A vector autoregression shows that weather shocks affect ozone for only about five days, which explains why the gain is concentrated at short horizons. We discuss what these findings imply for public alerts and for air-quality policy.
+format:
+  docx:
+    toc: false
+    number-sections: true
+    fig-width: 6.5
+  html:
+    toc: true
+    number-sections: true
+    embed-resources: true
+---
+
+# Introduction
+
+Ground-level ozone is one of the most harmful air pollutants in the United States. Short-term exposure irritates the airways, worsens asthma and is associated with higher daily mortality (Bell et al., 2004; U.S. EPA, 2020). Children, older adults and people who work or exercise outdoors face the greatest risk. In 2015 the U.S. Environmental Protection Agency (EPA) lowered the 8-hour ozone standard to 0.070 parts per million (ppm) (U.S. EPA, 2015), and the Dallas–Fort Worth region has not yet attained it.
+
+Because the harm from ozone comes from exposure on specific days, the value of information depends on timing. Only a warning issued in advance allows people to change their behaviour. For this reason, the Texas Commission on Environmental Quality (TCEQ) publishes a daily air-quality forecast and declares Ozone Action Days when high ozone is expected (TCEQ, n.d.), and the North Central Texas Council of Governments (NCTCOG) distributes these alerts to the public and to employers (NCTCOG, n.d.). Such information matters, because people reduce outdoor activities when smog alerts are issued (Neidell, 2009).
+
+Operational ozone forecasts are often produced by large chemical transport models (Zhang et al., 2012), which are expensive to run and difficult to evaluate from outside. A simpler question, which is the focus of this paper, is how much of daily ozone can be predicted with standard time-series methods and publicly available data, and whether today's weather adds useful information to such a forecast. We study the city of Dallas from 2016 to 2025 and forecast the daily maximum 8-hour ozone concentration one, two, three, five and seven days ahead.
+
+The paper makes three contributions. First, we identify the statistical process of ozone before comparing forecasts, which explains why some models are expected to fail. Second, we show that adding same-day weather produces a small but significant improvement that no simpler or more complex alternative beats out of sample. Third, we use a vector autoregression to explain why the gain from weather is short-lived, and we discuss what this implies for public alerts.
+
+Section 2 explains why daily ozone should be forecastable, Sections 3 and 4 describe the data and methods, Section 5 reports the results, Section 6 discusses the implications, and Section 7 concludes.
+
+# Why should daily ozone be forecastable?
+
+Ozone is not emitted directly. It forms in the lower atmosphere when nitrogen oxides and volatile organic compounds react in the presence of sunlight, and the reaction is faster at high temperatures (Jacob and Winner, 2009). Because emissions change only slowly from day to day, most of the daily variation in ozone is driven by meteorology: hot, sunny, dry and stagnant days produce high ozone, while humid, cloudy or windy days produce low ozone (Camalier et al., 2007). This physical mechanism suggests three sources of predictability, each of which leads to a testable implication.
+
+The first source is the seasonal cycle. Solar radiation and temperature follow a regular annual pattern, so seasonal terms should explain a substantial, but not dominant, part of the variance of ozone.
+
+The second source is persistence. Air masses usually last for more than one day, and ozone formed on one day can remain in the air overnight, so ozone should be positively autocorrelated after the seasonal cycle is removed. Because weather systems typically pass within a few days, however, this persistence should be limited, which points to a stationary, low-order autoregressive process rather than a random walk.
+
+The third source is weather. Since tomorrow's weather is correlated with today's, the conditions observed today contain information about tomorrow's ozone beyond the information in today's ozone itself. However, because weather changes within a few days, this information should be most useful one day ahead and should fade quickly at longer horizons.
+
+Sections 5.1 to 5.4 test these implications in turn. The same reasoning also explains the main limit of the approach: whatever is new in tomorrow's weather cannot be predicted from today's data, so a forecast based only on observed weather will always miss part of the variation, especially on extreme days.
+
+# Data
+
+All data come from the EPA Air Quality System daily summary files (U.S. EPA, n.d.), downloaded in October and November 2026. We use ozone, temperature, dew point and relative humidity from monitors located in the city of Dallas. Following the EPA completeness rule, we keep a monitor-day only if at least 75% of hourly values are valid. Ozone is measured as the daily maximum 8-hour average concentration (MDA8), which is the statistic used in the federal standard. Two aggregation choices are possible, and they answer different questions. The average MDA8 across the three Dallas ozone monitors (2.8 reporting on a typical day) measures the exposure of the city as a whole and is less affected by local noise or a single missing monitor, so it is our main forecast target. Compliance with the standard, however, is assessed at each monitor, so we use the highest monitor of the day when we study exceedances. The main result does not depend on this choice: for the highest monitor, the ARX is also 1.8% more accurate than the AR one day ahead (DM p = 0.017). Relative humidity and dew point are only available until 20 February 2025, so the sample runs from 1 March 2016 to 20 February 2025, a total of 3,279 days. Missing values are not imputed; ozone is missing on only 13 days.
+
+![Daily maximum 8-hour ozone in Dallas, average of monitors. Dashed lines mark the start of the validation period (2021) and the test period (2023); the dotted line is the 0.070 ppm standard.](img/ozone_timeseries.png){width=50%}
+
+Figure 1 shows the series. Mean ozone is 0.040 ppm with a standard deviation of 0.013 ppm, and the highest monitor exceeded the standard on 99 days. Consistent with the first implication above, ozone follows a clear annual cycle: concentrations are high from April to October, and every exceedance in the training period falls between April and September. Three pairs of Fourier terms in the day of the year explain 31% of the daily variance of ozone, compared with 77% for temperature. After seasonal adjustment, the augmented Dickey–Fuller test (Dickey and Fuller, 1979) rejects a unit root and the KPSS test (Kwiatkowski et al., 1992) does not reject stationarity. Ozone is positively correlated with temperature (0.51) and negatively correlated with relative humidity (−0.53). The correlation with humidity remains strong after seasonal adjustment (−0.60) and becomes small after two to three days, which is in line with the third implication.
+
+# Methodology
+
+## Models
+
+Let $y_t$ denote ozone on day $t$, $h$ the forecast horizon, $S_t$ the seasonal Fourier terms, and $T_t$, $D_t$ and $H_t$ temperature, dew point and relative humidity. The benchmark is a direct autoregressive model with seasonal terms,
+$$y_{t+h} = c + \phi\, y_t + S_{t+h}'\gamma + \varepsilon_{t+h}, \qquad (1)$$
+estimated separately for each horizon. Our main model, the ARX, adds the weather observed on the forecast day:
+$$y_{t+h} = c + \phi\, y_t + \beta_1 T_t + \beta_2 D_t + \beta_3 H_t + S_{t+h}'\gamma + \varepsilon_{t+h}. \qquad (2)$$
+The direct approach avoids the need to forecast the weather variables themselves.
+
+Each competitor represents a different view of ozone. The random walk ($\hat y_{t+h} = y_t$) assumes full persistence, the historical mean assumes none, and the seasonal model assumes that only the calendar matters. MA(1), MA(2), ARMA(1,1) and ARMA(2,1) models are fitted to seasonally adjusted ozone and forecast with the Kalman filter; they test whether the persistence of ozone is better described by short-lived shocks. To allow for nonlinear effects of weather, we estimate a nonlinear ARX that adds squares and cross-products of the weather variables, and a random forest with 300 trees and the same inputs as the ARX (Breiman, 2001). We also combine the AR and ARX forecasts with four weighting schemes, including Bates–Granger weights (Bates and Granger, 1969). Finally, for interval forecasts we compare seasonal empirical intervals with a GARCH(1,1) model of the forecast errors (Bollerslev, 1986). A vector autoregression (VAR) of ozone and the three weather variables is used only to describe the dynamic effect of weather (Sims, 1980).
+
+## Forecast design and evaluation
+
+To avoid look-ahead bias, the sample is divided into three periods. The training period (March 2016 to December 2020) is used to explore the data and identify the model. The validation period (January 2021 to December 2022) is used only to choose the autoregressive order, the weather variables and the width of the prediction intervals. The test period (January 2023 to February 2025, 772 days) is used only once, for the final comparison. All forecasts use an expanding window, re-estimated every 30 days with only data available on the forecast day.
+
+Forecast accuracy is measured by the root mean squared error (RMSE), reported relative to the AR benchmark, so that a value below one indicates a more accurate forecast. Equal predictive accuracy is tested with the Diebold–Mariano (DM) test (Diebold and Mariano, 1995), using a Newey–West variance (Newey and West, 1987). Because the ARX nests the AR, the DM test has low power for this comparison, and we therefore also report the Clark–West (CW) test (Clark and West, 2007). We further test forecast encompassing (Chong and Hendry, 1986; Harvey et al., 1998). For the highest monitor, 90% prediction intervals are built from validation-period errors separately for the warm and cold seasons, and exceedance probabilities are estimated with a logit model.
+
+# Results
+
+## Identification: ozone is a stationary AR(1) process
+
+Figure 2 shows the sample autocorrelation (ACF) and partial autocorrelation (PACF) functions of seasonally adjusted ozone in the training period. The evidence supports the second implication of Section 2 and points clearly to an AR(1) process. First, ozone is not a random walk. The estimated autoregressive coefficient is 0.53, far below one, and the Dickey–Fuller statistic of −23.2 is well beyond the 5% critical value of −2.86. A shock to ozone therefore loses half of its size in about one day. Second, ozone is not a moving-average process. The ACF of an MA(q) process would cut off after q lags, but the observed ACF decays gradually and closely follows the curve $0.53^k$ implied by an AR(1). The residuals of the MA(1) and MA(2) models also fail the Ljung–Box test (Ljung and Box, 1978) with p < 0.001. Third, one lag is sufficient: the PACF cuts off after the first lag, and the Schwarz (1978) information criterion selects the AR(1).
+
+![ACF (left) and PACF (right) of seasonally adjusted ozone, training period. The orange line is the ACF implied by an AR(1) with coefficient 0.53; dashed lines are ±1.96/√n.](img/acf_pacf.png){width=50%}
+
+## The estimated ARX model
+
+On the validation period, autoregressive orders one to three give almost the same accuracy, so the AR(1) is retained, in line with the identification results. We compared six candidate sets of predictors, built from temperature, dew point, relative humidity and PM2.5. The most accurate set includes all four variables, but the set without PM2.5 is within 0.2% of it, so PM2.5 adds almost nothing once the weather is known, and the smaller set is selected. Temperature alone, or temperature with PM2.5, improves the forecast much less. Pressure is measured at only one site and was not used, and wind was not included; we return to this point in Section 7. Estimated on the 2,446 days before 2023, the one-day-ahead model is
+
+$$\hat y_{t+1} = -0.0088 + \underset{(23.0)}{0.489}\, y_t + \underset{(6.7)}{0.00083}\, T_t - \underset{(-7.4)}{0.00098}\, D_t + \underset{(5.7)}{0.00040}\, H_t + S_{t+1}'\hat\gamma, \qquad R^2 = 0.54,$$
+
+with Newey–West t-statistics in parentheses. About half of today's deviation of ozone from its seasonal level remains on the following day. All three weather coefficients are highly significant: a warmer day raises tomorrow's ozone, and more moisture in the air, measured by dew point, lowers it. The positive sign on relative humidity may seem surprising, since its simple correlation with ozone is negative. However, relative humidity is largely determined by temperature and dew point, so its coefficient measures the effect of humidity when the other two variables are held constant. In the test period, its one-day forecast errors show no significant autocorrelation (Ljung–Box p = 0.13), which suggests that the model captures the predictable dynamics of the series, although the errors are biased downwards for reasons discussed in Section 5.6.
+
+## Weather dynamics
+
+To examine the third implication more directly, we estimate a VAR for seasonally adjusted ozone, temperature, dew point and humidity in the training period. The Schwarz criterion selects two lags, and the largest root of the system is 0.56, so the VAR is stable. The three weather variables jointly Granger-cause ozone (Granger, 1969; F = 13.3, p < 0.001); in other words, past weather contains information about future ozone that is not contained in past ozone.
+
+We also test for Granger causality in the reverse direction. Past ozone helps to predict temperature, dew point and humidity at the 5% level (F between 4.1 and 4.3, p between 0.013 and 0.017), but this evidence is much weaker than in the forward direction. Since ozone has little physical effect on daily weather, the likely explanation is that both series respond to omitted conditions such as sunshine, cloud cover and air stagnation. Granger causality measures predictive content rather than a causal effect, and this two-way relation does not affect our forecasts: the ARX uses only weather already observed on the forecast day, so weather needs to be informative, not exogenous. Because the VAR residuals still show some autocorrelation (multivariate Ljung–Box p < 0.001), we use the VAR to describe the dynamics rather than as a forecasting model.
+
+![Response of ozone (ppm) to a one-standard-deviation weather shock, with 95% bootstrap bands. Cholesky ordering: weather variables first, ozone last. VAR(2), training period.](img/var_irf.png){width=68%}
+
+Figure 3 shows the impulse responses. A one-standard-deviation increase in temperature raises ozone by about 0.0025 ppm on the same day, while a similar increase in dew point lowers ozone by about 0.004 ppm. Both effects disappear within about five days. The forecast-error variance decomposition gives the same picture: one day ahead, about 70% of the variance of ozone is due to its own shocks, and most of the remainder is due to dew point and temperature. Weather is therefore a genuine but short-lived source of predictability. This result implies that the gain from adding today's weather should be largest one day ahead and should decline with the horizon, which is the pattern we test next.
+
+## Out-of-sample accuracy
+
+Table 1 reports the accuracy of the main models in the test period. The AR benchmark is already strong. One day ahead, its RMSE is about 11% lower than that of the random walk and 36% lower than that of the historical mean, and it clearly outperforms the purely seasonal model. This confirms that both persistence and seasonality must be included in any useful forecast.
+
+: Table 1. Test-period accuracy (January 2023 – February 2025): RMSE relative to the AR(1) benchmark, and Diebold–Mariano p-values for the ARX against each model one day ahead
+
+| Model | h = 1 | h = 3 | h = 7 | DM p vs ARX, h = 1 |
+|---|---|---|---|---|
+| ARX (selected) | 0.982 | 0.993 | 0.996 | – |
+| AR(1) benchmark | 1.000 | 1.000 | 1.000 | 0.020 |
+| Random walk | 1.118 | 1.252 | 1.291 | < 0.001 |
+| Historical mean | 1.574 | 1.305 | 1.276 | < 0.001 |
+| Seasonal | 1.243 | 1.033 | 1.012 | < 0.001 |
+| MA(1) | 1.074 | | | < 0.001 |
+| ARMA(1,1) | 1.003 | | | 0.007 |
+| Nonlinear ARX | 0.980 | 0.979 | 0.981 | 0.69 |
+| Random forest | 1.004 | 1.024 | 1.054 | 0.084 |
+
+*Note: The one-day RMSE of the AR(1) is 0.0091 ppm (about 9 ppb). MA and ARMA models are compared one day ahead only. There are 766 to 772 forecast days, depending on the horizon.*
+
+Adding today's weather improves the forecast, as expected. One day ahead, the ARX reduces the RMSE by 1.9% relative to the AR, and the gain is significant according to both the DM test (p = 0.020) and the CW test (p < 0.001). As predicted by the VAR, the improvement becomes smaller at longer horizons, falling below 1% at three and seven days. At these horizons the DM test no longer rejects equal accuracy, but the CW test, which is designed for nested models, still finds a significant gain (p = 0.002 at three days and p = 0.018 at seven days).
+
+The last column of Table 1 compares the ARX directly with each alternative. The ARX is significantly more accurate than every simple time-series model (as are the MA(2) and ARMA(2,1) comparisons, not shown), while no more complex model is significantly better. The nonlinear ARX gives almost identical forecasts (p = 0.69), the random forest is about 2% less accurate, the four forecast combinations (relative RMSE 0.982 to 0.986) are no better than the ARX alone, and GARCH does not significantly improve the interval score (p = 0.085).
+
+## Why the alternative models fail
+
+The identification results in Section 5.1 explain the performance of each alternative. The random walk fails because ozone is stationary: with a coefficient of 0.53, a high-ozone day is usually followed by a return towards the seasonal level, not by another day at the same level. The historical mean and the seasonal model fail for the opposite reason, since they ignore the persistence that is visible in the ACF. The MA models fail because their forecasts return to the mean after one or two days, whereas an ozone shock decays more gradually. The ARMA(1,1) adds an MA coefficient of only 0.10, which brings no gain over the AR(1).
+
+The more flexible models fail for a different reason. With roughly 2,000 training days and a relationship that is close to linear, the random forest has more freedom than the data can support, so it partly fits noise. Forecast combination does not help because the ARX already contains all the useful information in the AR forecast: the hypothesis that the ARX encompasses the AR is not rejected (p = 0.92), while the hypothesis that the AR encompasses the ARX is rejected (p < 0.001). Finally, the GARCH model has a very persistent variance ($\alpha + \beta = 0.986$), but this mainly reflects the seasonal change in volatility, which the seasonal intervals already capture. In short, the ARX wins because its structure matches the properties of the data.
+
+## Forecasts in practice
+
+![Forecast made on 8 August 2024, when ozone reached 93 ppb. The blue line shows ARX forecasts one to seven days ahead; shaded bands are 50% and 90% ranges from validation errors; open dots are observed values; the dotted line is the 70 ppb standard.](img/fan_chart.png){width=50%}
+
+Figure 4 illustrates a forecast made on 8 August 2024, the highest-ozone day of the test period. The ARX expects ozone to fall back towards a normal summer level over the following week, and the uncertainty band widens with the horizon. Most observed values fall within the 90% band, although ozone in the later days is lower than the central forecast. Over the test period, the 90% intervals for the highest monitor cover 88% to 90% of observations, close to the nominal level. The standard was exceeded on 43 of the 772 test days, and an alert rule based on an exceedance probability of 0.10 to 0.20 identifies about half or more of these days, although with a considerable number of false alarms.
+
+Two weaknesses also appear. First, ozone in 2023 and 2024 was higher than in earlier years, and both the AR and the ARX under-predicted it by about 1.5 ppb on average. Because the expanding window gives equal weight to old and recent observations, it adapts slowly to such a level shift. The ARX nevertheless outperforms the AR in every test year. Second, the point forecasts are too low on the most extreme days. This is the limit identified in Section 2: the weather that produces extreme ozone is often not yet visible in today's observations.
+
+# Implications for daily life and policy
+
+The practical value of these forecasts lies in the decisions they make possible. When a high-ozone day is expected, parents of children with asthma can prepare medication, schools and sports programs can move outdoor activities to the morning, and employers can reduce outdoor work. Residents can also reduce ozone formation by carpooling or postponing refuelling and lawn mowing until the evening (NCTCOG, n.d.). All of these actions require a warning one day in advance, and such days are not rare: in our test period the standard was exceeded on about one day in eighteen.
+
+Our results suggest five implications for air-quality agencies. First, new forecasting methods, including machine-learning models, should always be compared with a simple autoregressive benchmark with seasonal terms; in our data the random forest did not outperform it. Second, because today's weather adds only about 2% to accuracy and its effect fades within a few days, the largest potential gains lie in using forecasts of tomorrow's weather, which is the approach that operational systems already follow. Third, alerts should be based on exceedance probabilities rather than point forecasts, since point forecasts miss most peaks. The threshold is a policy decision: a low threshold protects more people but produces more false alarms, which may reduce trust in warnings. Fourth, forecasting models should be re-estimated regularly and should give more weight to recent data, as the 2023–2024 level shift shows. Fifth, monitoring networks must be maintained, since our sample ends early only because one humidity monitor stopped reporting. Finally, forecasts reduce exposure but not ozone itself, so they complement, rather than replace, long-term emission controls.
+
+# Limitations and conclusion
+
+This study has several limitations. Some known drivers of ozone, such as wind speed, cloud cover and solar radiation, are not included, and they may explain part of the extreme days that the model misses. The forecasts use observed rather than forecast weather, and they assume that day-*t* data are complete when the forecast is made, although alerts are usually issued in the afternoon. The test period covers only about two years and 43 exceedance days, and the analysis is limited to one city. Future research could use archived numerical weather forecasts, allow model weights to change over time, and compare statistical forecasts directly with official TCEQ forecasts.
+
+Despite these limitations, the answer to our research question is clear. Daily ozone in Dallas is forecastable because it combines a regular seasonal cycle, short-lived persistence and a strong link with weather. A simple ARX model that reflects these three features is significantly more accurate than every simpler alternative, and no more complex model improves on it. Today's weather does help to forecast tomorrow's ozone, but its contribution is modest and short-lived, which suggests that further progress will come mainly from better forecasts of the weather itself.
+
+# References {.unnumbered}
+
+Bates, J. M., & Granger, C. W. J. (1969). The combination of forecasts. *Operational Research Quarterly, 20*(4), 451–468.
+
+Bell, M. L., McDermott, A., Zeger, S. L., Samet, J. M., & Dominici, F. (2004). Ozone and short-term mortality in 95 US urban communities, 1987–2000. *JAMA, 292*(19), 2372–2378.
+
+Bollerslev, T. (1986). Generalized autoregressive conditional heteroskedasticity. *Journal of Econometrics, 31*(3), 307–327.
+
+Breiman, L. (2001). Random forests. *Machine Learning, 45*(1), 5–32.
+
+Camalier, L., Cox, W., & Dolwick, P. (2007). The effects of meteorology on ozone in urban areas and their use in assessing ozone trends. *Atmospheric Environment, 41*(33), 7127–7137.
+
+Chong, Y. Y., & Hendry, D. F. (1986). Econometric evaluation of linear macro-economic models. *Review of Economic Studies, 53*(4), 671–690.
+
+Clark, T. E., & West, K. D. (2007). Approximately normal tests for equal predictive accuracy in nested models. *Journal of Econometrics, 138*(1), 291–311.
+
+Dickey, D. A., & Fuller, W. A. (1979). Distribution of the estimators for autoregressive time series with a unit root. *Journal of the American Statistical Association, 74*(366), 427–431.
+
+Diebold, F. X., & Mariano, R. S. (1995). Comparing predictive accuracy. *Journal of Business & Economic Statistics, 13*(3), 253–263.
+
+Granger, C. W. J. (1969). Investigating causal relations by econometric models and cross-spectral methods. *Econometrica, 37*(3), 424–438.
+
+Harvey, D. I., Leybourne, S. J., & Newbold, P. (1998). Tests for forecast encompassing. *Journal of Business & Economic Statistics, 16*(2), 254–259.
+
+Jacob, D. J., & Winner, D. A. (2009). Effect of climate change on air quality. *Atmospheric Environment, 43*(1), 51–63.
+
+Kwiatkowski, D., Phillips, P. C. B., Schmidt, P., & Shin, Y. (1992). Testing the null hypothesis of stationarity against the alternative of a unit root. *Journal of Econometrics, 54*(1–3), 159–178.
+
+Ljung, G. M., & Box, G. E. P. (1978). On a measure of lack of fit in time series models. *Biometrika, 65*(2), 297–303.
+
+Neidell, M. (2009). Information, avoidance behavior, and health: The effect of ozone on asthma hospitalizations. *Journal of Human Resources, 44*(2), 450–478.
+
+Newey, W. K., & West, K. D. (1987). A simple, positive semi-definite, heteroskedasticity and autocorrelation consistent covariance matrix. *Econometrica, 55*(3), 703–708.
+
+North Central Texas Council of Governments. (n.d.). *Air North Texas*. https://www.airnorthtexas.org
+
+Schwarz, G. (1978). Estimating the dimension of a model. *Annals of Statistics, 6*(2), 461–464.
+
+Sims, C. A. (1980). Macroeconomics and reality. *Econometrica, 48*(1), 1–48.
+
+Texas Commission on Environmental Quality. (n.d.). *Today's Texas air quality forecast*. https://www.tceq.texas.gov/airquality/monops/forecast_today.html
+
+U.S. Environmental Protection Agency. (2015). National Ambient Air Quality Standards for Ozone; Final rule. *Federal Register, 80*(206), 65292–65468.
+
+U.S. Environmental Protection Agency. (2020). *Integrated science assessment for ozone and related photochemical oxidants* (EPA/600/R-20/012).
+
+U.S. Environmental Protection Agency. (n.d.). *AirData: Pre-generated data files*. https://aqs.epa.gov/aqsweb/airdata/download_files.html
+
+Zhang, Y., Bocquet, M., Mallet, V., Seigneur, C., & Baklanov, A. (2012). Real-time air quality forecasting, part I: History, techniques, and current status. *Atmospheric Environment, 60*, 632–655.
+
+# Statement on generative AI and replication {.unnumbered}
+
+We used Claude (Anthropic) to assist with writing and debugging the R code and with drafting and editing the text. All results were checked by the authors, who take full responsibility for the content. The complete analysis can be reproduced with `Dallas_Ozone_Analysis.qmd` in our repository (https://github.com/mi11ie11/air-quality-prediction), using the EPA daily summary files.

@@ -2,7 +2,7 @@
 data/
 
 # Quarto / R output
-*.html
+# rendered HTML outputs are kept so results can be viewed without running the code
 *_files/
 .quarto/
 .Rhistory

@@ -1,0 +1,1520 @@
+---
+title: "Forecasting daily ozone in Dallas, Texas: full analysis and replication"
+author: "Manuel Hernando Nova Fuentes and Minglei Li"
+format:
+  html:
+    embed-resources: true
+    toc: true
+editor: visual
+execute:
+  warning: false
+  message: false
+---
+
+# STEP 0: Setup and parameters
+
+Loads the packages and sets every parameter in one place: data folder, seasonal terms, horizons, re-estimation frequency, and the three periods. `tseries` (stationarity tests) and `ranger` (random forest) are optional. The data folder is the first of `data/` (next to this file), `../data/`, `~/Desktop/air-quality-prediction/data` or `~/Downloads/Data` that contains the EPA zip files. If none is found, a folder `data/` is created and the files are downloaded from the EPA automatically.
+
+```{r}
+#| label: step0-setup
+suppressPackageStartupMessages({ library(data.table); library(ggplot2) })
+options(width = 200)
+has_tseries <- requireNamespace("tseries", quietly = TRUE)   # optional: ADF / KPSS tests
+has_ranger  <- requireNamespace("ranger",  quietly = TRUE)   # optional: random-forest approach
+
+# Folder with the EPA zips (any subfolder layout works)
+ROOT_CANDIDATES <- c("data", "../data", "~/Desktop/air-quality-prediction/data", "~/Downloads/Data")
+has_zips <- function(p) dir.exists(p) && length(list.files(p, pattern = "^daily_.*\\.zip$", recursive = TRUE)) > 0
+ROOT <- Find(has_zips, ROOT_CANDIDATES)          # first folder that really contains the EPA zips
+DOWNLOAD   <- FALSE      # TRUE = download missing files (and refresh the current year) from EPA
+if (is.null(ROOT)) {                             # no local copy: create data/ and download from the EPA
+  ROOT <- "data"; dir.create(ROOT, showWarnings = FALSE); DOWNLOAD <- TRUE
+  options(timeout = 600)
+}
+cat("Reading EPA files from:", normalizePath(ROOT), "\n")
+REPORT     <- FALSE      # TRUE = print the raw-data checks (rows per month/year, monitors per day)
+LAST_YEAR  <- 2026
+FIRST_YEAR <- c(ozone = 2015, pm25 = 2016, pressure = 2015, temperature = 2015, rh_dp = 2015)
+SOURCES    <- c(ozone = "44201", pm25 = "88101", pressure = "PRESS", temperature = "TEMP", rh_dp = "RH_DP")
+
+# Forecasting design
+K            <- 3                         # seasonal harmonics
+P_MAX        <- 3                         # largest AR order considered
+HS           <- c(1, 2, 3, 5, 7)          # horizons in days
+REFIT_EVERY  <- 30                        # days between re-estimations (expanding window)
+SAMPLE_START <- as.Date("2016-03-01")     # PM2.5 (1-hour) starts here
+VAL_START    <- as.Date("2021-01-01")     # validation period starts (model selection)
+TEST_START   <- as.Date("2023-01-01")     # test period starts (touched once, Step 6)
+SAMPLE_END_OVERRIDE <- NULL               # e.g. as.Date("2025-02-20"); NULL = last date with all variables
+THR <- 0.070                              # 2015 8-hour ozone standard (ppm)
+
+harm <- c(paste0("s", 1:K), paste0("c", 1:K))   # seasonal terms at the origin day
+HT   <- paste0(harm, "_t")                      # seasonal terms at the target day
+
+LABELS <- c(pm25 = "PM2.5 (µg/m³)", temperature = "Temperature (°F)",
+            humidity = "Relative humidity (%)", dewpoint = "Dew point (°F)")
+```
+
+# STEP 1: Data
+
+Reads the EPA AQS daily files for Dallas County, keeps the monitors in the city of Dallas, removes duplicate monitor-days and days with less than 75% valid hours, and builds **one value per day** per variable. Ozone is the average across monitors of the daily maximum 8-hour average (`ozone`), and also the highest monitor (`ozone_max`, the regulatory metric). The other variables are the average across monitors of the daily mean. It records the date of the newest file read (the data get revised), merges everything into `master`, and finds the last date on which all variables exist.
+
+```{r}
+#| label: step1-data
+download_missing <- function(code, years) {
+  for (y in years) {
+    f <- file.path(ROOT, sprintf("daily_%s_%d.zip", code, y))
+    if (file.exists(f) && y < as.integer(format(Sys.Date(), "%Y"))) next   # only refresh the current year
+    url <- sprintf("https://aqs.epa.gov/aqsweb/airdata/daily_%s_%d.zip", code, y)
+    ok  <- tryCatch(download.file(url, f, mode = "wb", quiet = TRUE) == 0,
+                    error = function(e) FALSE, warning = function(w) FALSE)
+    if (!ok) { message("could not download ", basename(f)); if (file.exists(f) && file.size(f) < 1000) file.remove(f) }
+  }
+}
+
+read_dallas_county <- function(z) {          # one zip -> Dallas County, Texas
+  tmp <- tempfile(); dir.create(tmp); on.exit(unlink(tmp, recursive = TRUE))
+  unzip(z, exdir = tmp)
+  csv <- list.files(tmp, pattern = "\\.csv$", full.names = TRUE, recursive = TRUE)[1]
+  d <- fread(csv, colClasses = "character")
+  d[suppressWarnings(as.integer(`State Code`)) == 48 & suppressWarnings(as.integer(`County Code`)) == 113]
+}
+
+read_aqs <- function(code) {
+  files <- list.files(ROOT, pattern = sprintf("^daily_%s_[0-9]{4}\\.zip$", code),
+                      full.names = TRUE, recursive = TRUE)
+  files <- files[!duplicated(basename(files))]
+  stopifnot("No zip files found: check ROOT" = length(files) > 0)
+  d <- rbindlist(lapply(files, read_dallas_county), use.names = TRUE, fill = TRUE)
+  dsites <- unique(d[trimws(`City Name`) == "Dallas", `Site Num`])      # city of Dallas
+  d <- d[`Site Num` %in% dsites]
+  num <- intersect(c("Arithmetic Mean", "1st Max Value", "Observation Count", "Observation Percent", "AQI"), names(d))
+  d[, (num) := lapply(.SD, as.numeric), .SDcols = num]
+  d[, `:=`(`Date Local` = as.Date(`Date Local`), POC = as.integer(POC),
+           Parameter = paste0(`Parameter Name`, ", ", `Sample Duration`, " (", `Units of Measure`, ")"),
+           Monitor   = paste(`Site Num`, POC, sep = "-"))]
+  d <- unique(d, by = c("Parameter", "Monitor", "Date Local"))          # one row per monitor-day
+  d <- d[`Observation Percent` >= 75]                                   # valid days only
+  cat(sprintf("%-4s files: %3d | newest file: %s | rows: %s\n", code, length(files),
+              format(max(file.mtime(files)), "%Y-%m-%d"), format(nrow(d), big.mark = ",")))
+  d
+}
+
+month_table <- function(x) {
+  m <- x[, .N, by = .(Parameter, Year = year(date), Month = factor(month.abb[month(date)], levels = month.abb))]
+  w <- dcast(m, Parameter + Year ~ Month, value.var = "N", fill = 0)
+  w[, Total := rowSums(.SD), .SDcols = intersect(month.abb, names(w))][]
+}
+raw_report <- function(d) {
+  print(d[, .N, by = .(`Site Num`, `Local Site Name`, `City Name`)][order(`Site Num`)])
+  print(d[, .N, by = Parameter])
+  print(month_table(unique(d[, .(Parameter, Monitor, date = `Date Local`)])))
+}
+
+raw <- list()
+for (s in names(SOURCES)) {
+  if (DOWNLOAD) download_missing(SOURCES[[s]], FIRST_YEAR[[s]]:LAST_YEAR)
+  raw[[s]] <- read_aqs(SOURCES[[s]])
+  if (REPORT) { cat("\n--", s, "--\n"); raw_report(raw[[s]]) }
+}
+cat("Data download/update dates are the file dates above. Record them in the report.\n")
+
+# ---- One value per day ----
+daily_mean <- function(d)
+  d[, .(value = mean(`Arithmetic Mean`, na.rm = TRUE), n_monitors = uniqueN(Monitor)),
+    by = .(`Date Local`, Parameter)][order(`Date Local`)]
+
+oz_daily <- raw$ozone[, .(ozone = mean(`1st Max Value`, na.rm = TRUE),       # average of monitors
+                          ozone_max = max(`1st Max Value`, na.rm = TRUE),    # highest monitor
+                          n_monitors = uniqueN(Monitor)), by = `Date Local`][order(`Date Local`)]
+pm_daily <- daily_mean(raw$pm25); pr_daily <- daily_mean(raw$pressure)
+tp_daily <- daily_mean(raw$temperature); rh_daily <- daily_mean(raw$rh_dp)
+
+PM_PARAM <- "PM2.5 - Local Conditions, 1 HOUR (Micrograms/cubic meter (LC))"
+RH_NAMES <- c(dewpoint = "Dew Point, 1 HOUR (Degrees Fahrenheit)",
+              humidity = "Relative Humidity , 1 HOUR (Percent relative humidity)")
+stopifnot("PM2.5 parameter name not found" = PM_PARAM %in% pm_daily$Parameter,
+          "Dew point / humidity names not found" = all(RH_NAMES %in% rh_daily$Parameter),
+          "Temperature has more than one parameter" = uniqueN(tp_daily$Parameter) == 1,
+          "Pressure has more than one parameter" = uniqueN(pr_daily$Parameter) == 1)
+
+# ---- Master table (one row per date) ----
+pick <- function(x, nm, param = NULL) {
+  x <- as.data.table(x); if (!is.null(param)) x <- x[Parameter == param]
+  out <- x[, .(date = as.Date(`Date Local`), v = value)]; setnames(out, "v", nm)
+}
+rh <- dcast(as.data.table(rh_daily), `Date Local` ~ Parameter, value.var = "value")
+setnames(rh, "Date Local", "date"); rh[, date := as.Date(date)]
+setnames(rh, unname(RH_NAMES), names(RH_NAMES)); rh <- rh[, c("date", names(RH_NAMES)), with = FALSE]
+
+master <- Reduce(function(a, b) merge(a, b, by = "date", all = TRUE),
+                 list(oz_daily[, .(date = as.Date(`Date Local`), ozone, ozone_max)],
+                      pick(pm_daily, "pm25", PM_PARAM), pick(pr_daily, "pressure"),
+                      pick(tp_daily, "temperature"), rh))[order(date)]
+
+# ---- Sample end: last date on which every variable is observed ----
+XS_ALL   <- c("pm25", "temperature", "dewpoint", "humidity")
+VARS_ALL <- c("ozone", "ozone_max", XS_ALL)
+last_obs <- sapply(VARS_ALL, function(v) as.character(max(master$date[!is.na(master[[v]])])))
+cat("\nLast date with data, by variable:\n"); print(last_obs)
+SAMPLE_END <- if (is.null(SAMPLE_END_OVERRIDE)) min(as.Date(last_obs)) else SAMPLE_END_OVERRIDE
+cat("SAMPLE_END =", format(SAMPLE_END), "(earlier runs ended on 2025-02-20)\n")
+
+# ---- Daily calendar with seasonal terms (gaps stay NA) ----
+add_harm <- function(dt) {
+  doy <- yday(dt$date)
+  for (k in 1:K) {
+    dt[, (paste0("s", k)) := sin(2 * pi * k * doy / 365.25)]
+    dt[, (paste0("c", k)) := cos(2 * pi * k * doy / 365.25)]
+  }
+  dt
+}
+cal <- merge(data.table(date = seq(SAMPLE_START, SAMPLE_END, by = "day")),
+             master[, c("date", VARS_ALL), with = FALSE], by = "date", all.x = TRUE)
+cal <- add_harm(cal)
+cat("Calendar:", format(min(cal$date)), "to", format(max(cal$date)), "|", nrow(cal), "days |",
+    "training <", format(VAL_START), "| validation <", format(TEST_START), "| test >=", format(TEST_START), "\n")
+```
+
+# STEP 2: Question, decision-maker and Diebold's six questions
+
+1.  **Loss function.** Squared error (RMSE) for the point forecast, with MAE as a check. For the alert application a missed exceedance costs more than a false alarm, so exceedance probabilities are also scored with the Brier score, hits and false alarms.
+2.  **Forecast object.** Daily maximum 8-hour ozone in the city of Dallas (ppm). Main target: average across monitors. Regulatory check: highest monitor.
+3.  **Forecast statement.** Point forecast, 90% prediction interval, and probability of exceeding 0.070 ppm.
+4.  **Horizon.** 1, 2, 3, 5 and 7 days ahead.
+5.  **Information set.** Ozone history, seasonal terms, and weather observed up to the forecast origin (temperature, dew point, relative humidity, PM2.5). A forecast of the target-day weather is the extension in Step 9.
+6.  **Complexity.** Benchmarks (persistence, historical mean, seasonal, AR), then added weather variables, nonlinear terms, a forecast combination and a random forest. Model choice is made on the validation period only.
+
+**Who uses the forecast and why.** Ground-level ozone irritates the airways and makes asthma and other lung diseases worse, which is why the EPA lowered the 8-hour standard to 0.070 ppm in 2015 (EPA, 2015). The Dallas-Fort Worth area does not meet the ozone standards and was reclassified as a "severe" nonattainment area for the 2008 standard in 2022 (EPA, 2022). The Texas Commission on Environmental Quality issues next-day Ozone Action Day alerts for the region (TCEQ), and residents, schools, outdoor workers and employers use them to limit exposure and emissions. A forecast a few days ahead, with an interval and a probability of exceeding 0.070 ppm, is the information these users need.
+
+# STEP 3: Exploration (training data only)
+
+Describes the data **using dates before the validation period only**, so no later information shapes the design. It shows the sample, balanced coverage, seasonal share of variance, tests for serial correlation and stationarity of the seasonally adjusted series, correlations of ozone with each variable at lags 0 to 7 days, and scatterplots. The seasonal adjustment is fitted on training data.
+
+```{r}
+#| label: step3-exploration
+#| fig-width: 10
+#| fig-height: 5
+VARS_MODEL <- c("ozone", XS_ALL)
+EXPL_END   <- VAL_START - 1
+
+# Descriptive plot of the full ozone series (periods marked; not used for any choice)
+print(ggplot(oz_daily[`Date Local` >= SAMPLE_START], aes(`Date Local`, ozone)) +
+        geom_line(linewidth = 0.2, colour = "steelblue") +
+        geom_vline(xintercept = c(VAL_START, TEST_START), linetype = 2, colour = "red") +
+        labs(title = "Dallas daily maximum 8-hour ozone (average of monitors); red lines = validation and test starts",
+             x = NULL, y = "ppm") + theme_minimal())
+
+balance_panel <- function(master, vars, from, to) {
+  bal <- master[date >= from & date <= to, c("date", vars), with = FALSE]
+  bal <- bal[complete.cases(bal)][order(date)]
+  days <- seq(min(bal$date), max(bal$date), by = "day"); runs <- rle(!(days %in% bal$date))
+  cat("Window:", format(min(bal$date)), "to", format(max(bal$date)), "| days with all", length(vars), "variables:", nrow(bal), "\n")
+  cat("Calendar days:", length(days), "| missing:", length(days) - nrow(bal),
+      "| longest gap:", if (any(runs$values)) max(runs$lengths[runs$values]) else 0, "days\n")
+  bal
+}
+bal_tr <- balance_panel(master, VARS_MODEL, SAMPLE_START, EXPL_END)
+
+cat("\nCorrelation matrix (training):\n"); print(round(cor(bal_tr[, ..VARS_MODEL]), 3))
+
+long <- melt(bal_tr, id.vars = c("date", "ozone"), measure.vars = XS_ALL, variable.name = "explanatory", value.name = "x")
+long[, explanatory := factor(explanatory, levels = XS_ALL, labels = unname(LABELS[XS_ALL]))]
+print(ggplot(long, aes(x, ozone)) + geom_point(alpha = 0.2) +
+        geom_smooth(method = "loess", formula = y ~ x, se = FALSE) +
+        facet_wrap(~ explanatory, scales = "free_x", ncol = 2) +
+        labs(title = "Ozone vs other variables (training period)", x = NULL, y = "Ozone (ppm)") + theme_minimal())
+
+# Seasonal adjustment fitted on training data only
+cal_tr <- copy(cal[date <= EXPL_END])
+for (v in VARS_MODEL) {
+  obs <- !is.na(cal_tr[[v]]); adj <- rep(NA_real_, nrow(cal_tr))
+  adj[obs] <- resid(lm(reformulate(harm, v), data = cal_tr))
+  cal_tr[, (paste0(v, "_adj")) := adj]
+}
+lb   <- function(z) Box.test(z, lag = 10, type = "Ljung-Box")$p.value
+adf  <- function(z) if (has_tseries) suppressWarnings(tseries::adf.test(z)$p.value) else NA_real_
+kpss <- function(z) if (has_tseries) suppressWarnings(tseries::kpss.test(z, null = "Level")$p.value) else NA_real_
+expl <- rbindlist(lapply(VARS_MODEL, function(v) {
+  a <- na.omit(cal_tr[[paste0(v, "_adj")]])
+  data.table(variable = v, days = length(a),
+             seasonal_R2 = round(summary(lm(reformulate(harm, v), data = cal_tr))$r.squared, 3),
+             LB10_adj_p = round(lb(a), 4), ADF_adj_p = round(adf(a), 4), KPSS_adj_p = round(kpss(a), 4))
+}))
+cat("\nSeasonal share of variance and tests on the seasonally adjusted series (training):\n")
+print(expl); cat("(Ljung-Box H0: white noise | ADF H0: unit root | KPSS H0: stationary)\n")
+
+cc <- sapply(XS_ALL, function(v) {
+  z <- ccf(cal_tr$ozone_adj, cal_tr[[paste0(v, "_adj")]], lag.max = 7, na.action = na.pass, plot = FALSE)
+  round(z$acf[z$lag >= 0], 3)
+})
+rownames(cc) <- paste0("k=", 0:7)
+cat("\nCorrelation of ozone(t) with each variable k days earlier, seasonally adjusted (training):\n"); print(cc)
+
+op <- par(mfrow = c(1, 2)); acf(cal_tr$ozone_adj, 30, na.action = na.pass, main = "Ozone (adjusted): ACF")
+pacf(cal_tr$ozone_adj, 30, na.action = na.pass, main = "Ozone (adjusted): PACF"); par(op)
+```
+
+# PATCH 3B: Seasonal graphics (training data only)
+
+Two seasonal plots. The box plot by month shows the seasonal level and spread of ozone and where the 0.070 ppm threshold sits. The seasonal plot draws one line per year (7-day moving average) against the day of the year, so a year that is unusually high or low stands out. Only training dates are used.
+
+```{r}
+#| label: patch3b-seasonal-graphics
+#| fig-width: 10
+#| fig-height: 5
+sg <- cal[date <= EXPL_END, .(date, ozone)]
+sg[, `:=`(month = factor(month.abb[month(date)], levels = month.abb), year = factor(year(date)), doy = yday(date))]
+sg[, ma7 := frollmean(ozone, 7, na.rm = TRUE), by = year]
+
+print(ggplot(sg[!is.na(ozone)], aes(month, ozone)) + geom_boxplot(fill = "steelblue", alpha = 0.3, outlier.size = 0.6) +
+        geom_hline(yintercept = THR, linetype = 2, colour = "red") +
+        labs(title = "Ozone by month, training period (red line = 0.070 ppm standard)", x = NULL, y = "ppm") + theme_minimal())
+
+print(ggplot(sg[!is.na(ma7)], aes(doy, ma7, colour = year)) + geom_line(linewidth = 0.4) +
+        labs(title = "Seasonal plot: 7-day average ozone by day of the year, one line per year (training)",
+             x = "Day of the year", y = "ppm", colour = NULL) + theme_minimal())
+
+cat("Exceedance days (> 0.070 ppm, average of monitors) by month, training period:\n")
+print(dcast(sg[!is.na(ozone), .(days = sum(ozone > THR)), by = .(month)], . ~ month, value.var = "days")[, -1])
+```
+
+# STEP 4: Forecast engine
+
+Defines, once, everything that Steps 5 to 9 use. **Design table:** for a forecast origin day `t` and horizon `h`, it builds the target `y(t+h)`, ozone lags at the origin, weather at the origin, and seasonal terms for the target day. **Expanding window:** the models are re-estimated every 30 days using only pairs whose target was known before the block starts (no look-ahead). **Models:** persistence, historical mean, seasonal, AR(p), ARX (AR plus weather), nonlinear ARX (squares and products), the AR/ARX combination, and an optional random forest. **Tests:** relative RMSE and MAE, Diebold-Mariano (two-sided, Newey-West, lag h-1, t reference) and Clark-West (one-sided; valid for nested models, i.e. ARX versus AR).
+
+```{r}
+#| label: step4-engine
+ar_vars  <- function(p) paste0("o", 0:(p - 1))
+nl_names <- function(xs) {                       # squares and pairwise products
+  xs <- sort(xs)
+  c(paste0(xs, "_sq"), if (length(xs) > 1) combn(xs, 2, function(z) paste0(z[1], "_x_", z[2])) else character(0))
+}
+
+make_design <- function(cal, target, xs, h, pmax = P_MAX) {
+  out <- data.table(date = cal$date)
+  out[, y := shift(cal[[target]], -h)]                                    # target on day t+h
+  for (p in 0:(pmax - 1)) out[, (paste0("o", p)) := shift(cal[[target]], p)]   # ozone at t, t-1, ...
+  for (v in xs) {
+    out[, (v)                := cal[[v]]]                                 # weather at the origin
+    out[, (paste0(v, "_tgt")) := shift(cal[[v]], -h)]                     # weather on the target day (oracle only)
+    out[, (paste0(v, "_sq"))  := cal[[v]]^2]
+  }
+  if (length(xs) > 1) for (pr in combn(sort(xs), 2, simplify = FALSE))
+    out[, (paste0(pr[1], "_x_", pr[2])) := cal[[pr[1]]] * cal[[pr[2]]]]
+  for (v in harm) out[, (paste0(v, "_t")) := shift(cal[[v]], -h)]         # seasonal terms of the target day
+  out
+}
+
+# Expanding-window direct forecasts. Origins in [from, to]; each block uses only data known before it starts.
+run_expanding <- function(des, specs, h, from, to = as.Date("2100-01-01"), refit_every = REFIT_EVERY,
+                          rf_vars = NULL, drop_train_years = NULL) {
+  need <- unique(c("y", "o0", unlist(specs), rf_vars))
+  z    <- des[complete.cases(des[, ..need])]                   # same days for every model: fair comparison
+  te   <- z[date >= from & date <= to]
+  stopifnot("Too few forecast origins in this window" = nrow(te) > 30)
+  te[, block := as.integer(date - from) %/% refit_every]
+  cn <- c("persistence", "hist_mean", names(specs), if (!is.null(rf_vars)) "rf")
+  P  <- matrix(NA_real_, nrow(te), length(cn), dimnames = list(NULL, cn))
+  P[, "persistence"] <- te$o0
+  for (b in unique(te$block)) {
+    idx <- which(te$block == b); start <- min(te$date[idx])
+    tr  <- z[date + h < start]                                 # target known before the block starts
+    if (!is.null(drop_train_years)) tr <- tr[!(year(date) %in% drop_train_years)]
+    P[idx, "hist_mean"] <- mean(tr$y)
+    for (m in names(specs)) P[idx, m] <- predict(lm(reformulate(specs[[m]], "y"), data = tr), newdata = te[idx])
+    if (!is.null(rf_vars)) {
+      rf <- ranger::ranger(reformulate(rf_vars, "y"), data = tr[, c("y", rf_vars), with = FALSE], num.trees = 300, seed = 1)
+      P[idx, "rf"] <- predict(rf, data = te[idx, ..rf_vars])$predictions
+    }
+  }
+  data.table(date = te$date, h = h, y = te$y, P)
+}
+
+# ---- Tests ----
+nw_t <- function(f, lag) {                      # t-statistic of mean(f), Newey-West (Bartlett) variance
+  n <- length(f); u <- f - mean(f); s <- sum(u * u) / n
+  if (lag > 0) for (k in 1:lag) s <- s + 2 * (1 - k / (lag + 1)) * sum(u[(k + 1):n] * u[1:(n - k)]) / n
+  if (!is.finite(s) || s <= 0) return(NA_real_)
+  mean(f) / sqrt(s / n)
+}
+dm_p <- function(e_b, e_m, h) 2 * pt(-abs(nw_t(e_b^2 - e_m^2, h - 1)), df = length(e_b) - 1)   # H1: unequal accuracy
+cw_p <- function(y, p_b, p_m, h)                                                             # H1: larger model better
+  pnorm(nw_t((y - p_b)^2 - ((y - p_m)^2 - (p_b - p_m)^2), h - 1), lower.tail = FALSE)
+
+NESTED <- c("ARX", "ARX_nl", "ARX_oracle")       # models that contain the AR benchmark
+evaluate <- function(pred, bench = "AR") {
+  h <- pred$h[1]; y <- pred$y; mods <- setdiff(names(pred), c("date", "h", "y"))
+  rmse_f <- function(p) sqrt(mean((y - p)^2))
+  rb <- rmse_f(pred[[bench]]); rp <- rmse_f(pred$persistence)
+  rbindlist(lapply(mods, function(m) {
+    p <- pred[[m]]
+    data.table(h = h, model = m, n = length(y), RMSE = rmse_f(p), MAE = mean(abs(y - p)),
+               vs_AR = rmse_f(p) / rb, vs_persist = rmse_f(p) / rp,
+               DM_p = if (m == bench) NA_real_ else dm_p(y - pred[[bench]], y - p, h),
+               CW_p = if (m %in% NESTED) cw_p(y, pred[[bench]], p, h) else NA_real_)
+  }))
+}
+fmt <- function(x) { x <- copy(x); num <- setdiff(names(x)[sapply(x, is.numeric)], c("h", "n"))
+                     x[, (num) := lapply(.SD, signif, 4), .SDcols = num]; x[] }
+cat("Engine ready. DM = Diebold-Mariano (two-sided). CW = Clark-West (one-sided, nested models only).\n")
+```
+
+# STEP 5: Model selection on the validation period
+
+Chooses the AR order and the set of weather variables **using only the validation period (2021 to 2022)**; the test period is untouched. Every candidate is forecast with the expanding-window engine at every horizon. The AR order is the one with the lowest relative RMSE. With that order fixed, the weather set is chosen by its average RMSE relative to the selected AR across horizons, preferring the smallest set within 0.2% of the best (parsimony). The ARX always adds weather to the selected AR, so the two are nested and the Clark-West test is valid.
+
+```{r}
+#| label: step5-selection
+CAND <- list(temp = "temperature", humid = "humidity", hum_dew = c("dewpoint", "humidity"),
+             temp_hum_dew = c("temperature", "dewpoint", "humidity"),
+             pm_temp = c("pm25", "temperature"), all4 = XS_ALL)
+
+sel_specs <- list(); meta <- list()
+for (p in 1:P_MAX) {
+  nm <- paste0("AR_p", p); sel_specs[[nm]] <- c(ar_vars(p), HT)
+  meta[[nm]] <- data.table(model = nm, set = "none", p = p, n_vars = 0L)
+}
+for (cn in names(CAND)) for (p in 1:P_MAX) {
+  nm <- paste0("ARX_", cn, "_p", p); sel_specs[[nm]] <- c(ar_vars(p), CAND[[cn]], HT)
+  meta[[nm]] <- data.table(model = nm, set = cn, p = p, n_vars = length(CAND[[cn]]))
+}
+meta <- rbindlist(meta)
+
+val_rm <- rbindlist(lapply(HS, function(h) {
+  pr <- run_expanding(make_design(cal, "ozone", XS_ALL, h), sel_specs, h,
+                      from = VAL_START, to = TEST_START - h - 1)       # targets stay before the test period
+  data.table(h = h, n = nrow(pr), model = names(sel_specs),
+             RMSE = sapply(names(sel_specs), function(m) sqrt(mean((pr$y - pr[[m]])^2))))
+}))
+
+ar_models <- grep("^AR_p", names(sel_specs), value = TRUE)
+val_rm[, rel_ar := RMSE / min(RMSE[model %in% ar_models]), by = h]
+AR_STAR <- val_rm[model %in% ar_models, .(score = mean(rel_ar)), by = model][which.min(score), model]
+SEL_P   <- meta[model == AR_STAR, p]
+cat("Validation: AR order selected =", SEL_P, "\n")
+print(val_rm[model %in% ar_models, .(mean_rel_RMSE = round(mean(rel_ar), 4)), by = model])
+
+val_rm[, vs_ARstar := RMSE / RMSE[model == AR_STAR], by = h]
+arx <- merge(val_rm[grepl("^ARX_", model), .(score = mean(vs_ARstar), score_h1 = vs_ARstar[h == 1]), by = model],
+             meta, by = "model")[p == SEL_P]
+pickrow <- arx[score <= min(score) * 1.002][order(n_vars, score)][1]       # parsimony rule
+SEL_SET <- pickrow$set; SEL_XS <- CAND[[SEL_SET]]
+ARV <- ar_vars(SEL_P)
+
+cat("\nValidation: weather sets added to AR(", SEL_P, "); score = mean RMSE relative to AR across horizons (<1 = better)\n", sep = "")
+print(fmt(arx[order(score)][, chosen := (model == pickrow$model)][, .(set, n_vars, score, score_h1, chosen)]))
+if (min(arx$score) >= 1) cat("WARNING: no weather set beats the AR on validation; ARX is reported only as an alternative.\n")
+cat("\nSELECTED: AR order p =", SEL_P, "| weather variables =", paste(SEL_XS, collapse = ", "), "\n")
+```
+
+# PATCH 5A: Information criteria for the AR order and the number of harmonics
+
+The AR order and the number of Fourier terms are chosen with AIC and SIC. Both criteria are computed on the **training period only** (one-day-ahead regressions, the same estimation sample for every model), for p = 1 to 3 and K = 1 to 4 harmonics, with and without the selected weather variables. This is a check on the validation-based choice of Step 5 and on the fixed K = 3, not a second selection.
+
+```{r}
+#| label: patch5a-information-criteria
+des_ic <- make_design(cal, "ozone", XS_ALL, 1)
+doy_t  <- yday(des_ic$date + 1)
+for (k in 1:4) {
+  des_ic[, (paste0("S", k)) := sin(2 * pi * k * doy_t / 365.25)]
+  des_ic[, (paste0("C", k)) := cos(2 * pi * k * doy_t / 365.25)]
+}
+need_ic <- c("y", ar_vars(P_MAX), SEL_XS)
+tr_ic <- des_ic[date + 1 < VAL_START][complete.cases(des_ic[date + 1 < VAL_START, ..need_ic])]
+
+ic_tab <- rbindlist(lapply(1:4, function(k) rbindlist(lapply(1:P_MAX, function(p) {
+  hk <- paste0(c("S", "C"), rep(1:k, each = 2))
+  rbindlist(lapply(c("AR", "ARX"), function(m) {
+    f <- lm(reformulate(c(ar_vars(p), if (m == "ARX") SEL_XS, hk), "y"), data = tr_ic)
+    data.table(model = m, p = p, K = k, n = nobs(f), AIC = AIC(f), SIC = BIC(f))
+  }))
+}))))
+ic_tab[, `:=`(best_AIC = AIC == min(AIC), best_SIC = SIC == min(SIC)), by = model]
+cat("Training period, h = 1, common sample of", nrow(tr_ic), "days (lower AIC / SIC = better):\n")
+print(fmt(ic_tab[order(model, K, p)]))
+cat("\nChoice by criterion:\n")
+print(rbind(ic_tab[best_AIC == TRUE, .(criterion = "AIC", model, p, K)], ic_tab[best_SIC == TRUE, .(criterion = "SIC", model, p, K)]))
+cat("Validation choice (Step 5): p =", SEL_P, "with K =", K, "harmonics.\n")
+```
+
+# PATCH 5B: Trend versus seasonal versus level shift
+
+Compares three deterministic specifications with the same expanding-window engine: seasonal harmonics only (the current AR), harmonics plus a linear trend, and harmonics plus a level-shift dummy from `BREAK_DATE` (2023). **Important:** the 2023 dummy is zero for every validation target, so it cannot be evaluated or selected on the validation period. It is shown on the test period only, as an ex-post (oracle) diagnostic. The first test block is estimated with no post-break data and later blocks have very few post-break days, so the dummy is estimated in real time with little information. The trend is the only specification that can be chosen on validation.
+
+```{r}
+#| label: patch5b-trend-vs-seasonal
+BREAK_DATE <- as.Date("2023-01-01")
+
+add_deterministic <- function(des, h) {
+  des[, trend_t := as.numeric(date + h - SAMPLE_START) / 365.25]    # years since sample start, at the target day
+  des[, shift_t := as.integer(date + h >= BREAK_DATE)]              # 1 if the target day is on/after the break
+  des[]
+}
+det_specs <- list(AR = c(ar_vars(SEL_P), HT),
+                  AR_trend = c(ar_vars(SEL_P), HT, "trend_t"),
+                  AR_shift = c(ar_vars(SEL_P), HT, "shift_t"))
+
+run_det <- function(h, from, to) {
+  des <- add_deterministic(make_design(cal, "ozone", XS_ALL, h), h)
+  sp  <- det_specs
+  if (to + h < BREAK_DATE) sp$AR_shift <- NULL        # dummy is all zeros: not identified, drop
+  suppressWarnings(run_expanding(des, sp, h, from = from, to = to))
+}
+eval_det <- function(pr) {
+  tab <- evaluate(pr[, intersect(names(pr), c("date", "h", "y", "persistence", names(det_specs))), with = FALSE])
+  h <- pr$h[1]
+  for (m in intersect(names(pr), c("AR_trend", "AR_shift")))
+    tab[model == m, CW_p := cw_p(pr$y, pr$AR, pr[[m]], h)]       # AR is nested in both
+  tab
+}
+
+det_val  <- rbindlist(lapply(HS, function(h) eval_det(run_det(h, VAL_START, TEST_START - h - 1))))[, period := "validation"]
+det_test <- rbindlist(lapply(HS, function(h) eval_det(run_det(h, TEST_START, as.Date("2100-01-01")))))[, period := "test (confirmation only)"]
+det_all  <- rbind(det_val, det_test, fill = TRUE)
+
+cat("Deterministic components: RMSE relative to the seasonal-only AR (vs_AR < 1 = better)\n")
+cat("AR_shift is not identified on validation. On test it uses a break date known ex post.\n")
+print(fmt(det_all[model %in% c("AR_trend", "AR_shift"), .(period, h, model, RMSE, vs_AR, DM_p, CW_p)][order(period, model, h)]))
+
+# Mean error by year, h = 1: does the trend or the shift remove the level shift?
+pr1 <- run_det(1, TEST_START, as.Date("2100-01-01"))
+bias_year <- pr1[, .(days = .N, bias_AR = mean(y - AR), bias_trend = mean(y - AR_trend), bias_shift = mean(y - AR_shift)),
+                 by = .(year = year(date))]
+cat("\nMean forecast error (actual - forecast) by year, h = 1, test period:\n"); print(fmt(bias_year))
+
+val_means <- det_val[model %in% c("AR_trend"), .(mean_vs_AR = mean(vs_AR))]
+cat("\nValidation decision: the trend", if (val_means$mean_vs_AR < 0.998) "IMPROVES" else "does NOT improve",
+    "the harmonics-only AR (mean relative RMSE =", signif(val_means$mean_vs_AR, 4), "across horizons).\n")
+```
+
+# PATCH 5C: MA and ARMA alternatives to the AR
+
+Fits MA(1), MA(2), ARMA(1,1) and ARMA(2,1) to the seasonally adjusted ozone series (harmonics re-fitted on data before each block). Every 30 days the coefficients are re-estimated on data known before the block starts, then frozen. Inside the block the Kalman filter updates the innovations with each new observation, and multi-step forecasts are iterated from each origin. The forecast is the seasonal fit at the target day plus the ARMA forecast of the adjusted series. Missing past values of the adjusted series are replaced by the series mean (zero) in the recursion. The AR benchmark is the direct regression forecast of the engine, so the comparison is on the same origins and the same targets. Neither model is nested in the AR(p), so no Clark-West test is reported.
+
+```{r}
+#| label: patch5c-arma
+ORDERS <- list(MA1 = c(0, 1), MA2 = c(0, 2), ARMA11 = c(1, 1), ARMA21 = c(2, 1))
+
+arma_expanding <- function(orders, from, to, hs = HS, refit_every = REFIT_EVERY) {
+  n <- nrow(cal); dts <- cal$date; HM <- max(hs)
+  idx <- which(dts >= from & dts <= to)
+  blk <- as.integer(dts[idx] - from) %/% refit_every
+  rows <- list()
+  for (b in unique(blk)) {
+    ii <- idx[blk == b]; start <- dts[min(ii)]; end_i <- max(ii)
+    sfit <- lm(reformulate(harm, "ozone"), data = cal[date < start])              # seasonal part, known data only
+    seas <- as.numeric(predict(sfit, newdata = cal))
+    adj  <- cal$ozone - seas
+    for (nm in names(orders)) {
+      od <- orders[[nm]]
+      fa <- tryCatch(arima(adj[dts < start], order = c(od[1], 0, od[2]), method = "CSS-ML"), error = function(e) NULL)
+      if (is.null(fa)) next
+      cf <- coef(fa)
+      ff <- tryCatch(arima(adj[1:end_i], order = c(od[1], 0, od[2]), fixed = cf, transform.pars = FALSE), error = function(e) NULL)
+      if (is.null(ff)) next
+      res <- as.numeric(residuals(ff)); res[is.na(res)] <- 0
+      phi <- cf[grep("^ar", names(cf))]; th <- cf[grep("^ma", names(cf))]; mu <- unname(cf["intercept"])
+      p <- length(phi); q <- length(th)
+      for (i in ii) {
+        xh <- if (p > 0) adj[(i - p + 1):i] else numeric(0); xh[is.na(xh)] <- mu
+        xv <- c(xh, numeric(HM)); ev <- c(if (q > 0) res[(i - q + 1):i], numeric(HM))
+        for (j in 1:HM) xv[p + j] <- mu + (if (p > 0) sum(phi * (xv[p + j - (1:p)] - mu)) else 0) + (if (q > 0) sum(th * ev[q + j - (1:q)]) else 0)
+        ok <- hs[i + hs <= n]
+        if (length(ok)) rows[[length(rows) + 1]] <- data.table(model = nm, date = dts[i], h = ok, f = seas[i + ok] + xv[p + ok])
+      }
+    }
+  }
+  rbindlist(rows)
+}
+
+arma_vs_ar <- function(arma, from, period) {
+  rbindlist(lapply(HS, function(hh) {
+    to_h <- if (period == "validation") TEST_START - hh - 1 else as.Date("2100-01-01")
+    ar <- run_expanding(make_design(cal, "ozone", XS_ALL, hh), list(AR = c(ar_vars(SEL_P), HT)), hh,
+                        from = from, to = to_h)[, .(date, y, persistence, AR)]
+    w  <- dcast(arma[h == hh], date ~ model, value.var = "f")
+    m  <- merge(ar, w, by = "date"); m <- m[complete.cases(m)]; m[, h := hh]
+    setcolorder(m, c("date", "h", "y"))
+    evaluate(m)[, period := period]
+  }))
+}
+
+arma_val  <- arma_expanding(ORDERS, from = VAL_START,  to = TEST_START - 2)
+arma_test <- arma_expanding(ORDERS, from = TEST_START, to = max(cal$date))
+arma_tab  <- rbind(arma_vs_ar(arma_val,  VAL_START,  "validation"),
+                   arma_vs_ar(arma_test, TEST_START, "test (confirmation only)"))
+
+cat("ARMA on the seasonally adjusted series vs the AR (vs_AR < 1 = ARMA better)\n")
+print(fmt(arma_tab[model %in% names(ORDERS), .(period, h, model, n, RMSE, vs_AR, DM_p)][order(period, model, h)]))
+cat("\nValidation, mean relative RMSE across horizons:\n")
+print(fmt(arma_tab[period == "validation" & model %in% names(ORDERS), .(mean_vs_AR = mean(vs_AR)), by = model]))
+```
+
+# PATCH 5D: Vector autoregression, Granger causality and impulse responses
+
+To model ozone and the weather jointly, a VAR is fitted to the **seasonally adjusted training data** (the adjustment of Step 3) for ozone and the three selected weather variables. Short gaps are filled by linear interpolation so that the lags are on consecutive days. The lag order is chosen by SIC (`VARselect`). The output gives **(a)** stability (largest root of the companion matrix) and a multivariate Ljung-Box test on the residuals, **(b)** Granger-causality F tests in both directions, **(c)** impulse responses of ozone to one-standard-deviation weather shocks (Cholesky order: weather first, ozone last, so ozone does not move the weather on the same day), with bootstrap 95% bands, and **(d)** the forecast-error variance decomposition of ozone. The VAR is a description of the dynamics, not a competing forecast: the ozone equation of a VAR at h = 1 has the same regressors as the ARX with lagged weather, and the weather itself does not need to be forecast for our target.
+
+```{r}
+#| label: patch5d-var-granger
+#| fig-width: 10
+#| fig-height: 4
+if (!requireNamespace("vars", quietly = TRUE)) {
+  cat("Package 'vars' is not installed: run install.packages('vars') to produce this section.\n")
+} else {
+  vn <- c(paste0(SEL_XS, "_adj"), "ozone_adj")          # Cholesky order: weather first, ozone last
+  Y  <- as.matrix(cal_tr[, ..vn]); n_na <- colSums(is.na(Y))
+  for (j in seq_along(vn)) Y[, j] <- approx(seq_len(nrow(Y)), Y[, j], xout = seq_len(nrow(Y)), rule = 2)$y
+  colnames(Y) <- sub("_adj$", "", vn); names(n_na) <- colnames(Y)
+  cat("Training data", format(min(cal_tr$date)), "to", format(max(cal_tr$date)), "|", nrow(Y), "days | interpolated days:",
+      paste(names(n_na), n_na, sep = " = ", collapse = ", "), "\n")
+
+  sel <- vars::VARselect(Y, lag.max = 7, type = "const")
+  cat("\nLag order chosen by each criterion (lag.max = 7):\n"); print(sel$selection)
+  P_VAR <- as.integer(sel$selection[["SC(n)"]])
+  vm <- vars::VAR(Y, p = P_VAR, type = "const")
+  st <- vars::serial.test(vm, lags.pt = 10, type = "PT.adjusted")
+  cat("\n(a) VAR(", P_VAR, ") chosen by SIC | largest root modulus = ", round(max(vars::roots(vm)), 3),
+      " (< 1 = stable) | multivariate Ljung-Box, 10 lags: p = ", signif(st$serial$p.value, 3), "\n", sep = "")
+
+  # (b) Granger causality: F test that all lags of `causes` can be dropped from the equation of `effect`
+  dm <- as.data.frame(vm$datamat)
+  granger_F <- function(effect, causes) {
+    rhs  <- setdiff(names(coef(vm$varresult[[effect]])), "const")
+    drop <- unlist(lapply(causes, function(v) grep(paste0("^", v, "\\.l[0-9]+$"), rhs, value = TRUE)))
+    a <- anova(lm(reformulate(setdiff(rhs, drop), effect), data = dm), lm(reformulate(rhs, effect), data = dm))
+    data.table(cause = paste(causes, collapse = " + "), effect = effect, F = a$F[2], df = a$Df[2], p = a$`Pr(>F)`[2])
+  }
+  gc <- rbind(rbindlist(lapply(SEL_XS, function(v) granger_F("ozone", v))),
+              granger_F("ozone", SEL_XS),
+              rbindlist(lapply(SEL_XS, function(v) granger_F(v, "ozone"))))
+  cat("\n(b) Granger causality (H0: the cause does not help predict the effect):\n"); print(fmt(gc))
+
+  # (c) impulse responses of ozone
+  ir  <- vars::irf(vm, impulse = SEL_XS, response = "ozone", n.ahead = 10, ortho = TRUE, boot = TRUE, runs = 200, seed = 1)
+  irt <- rbindlist(lapply(SEL_XS, function(v) data.table(impulse = v, day = 0:10, irf = ir$irf[[v]][, "ozone"],
+                                                         lo = ir$Lower[[v]][, "ozone"], hi = ir$Upper[[v]][, "ozone"])))
+  print(ggplot(irt, aes(day, irf)) + geom_ribbon(aes(ymin = lo, ymax = hi), fill = "steelblue", alpha = 0.25) +
+          geom_line(colour = "steelblue") + geom_hline(yintercept = 0, linetype = 2) + facet_wrap(~ impulse, nrow = 1) +
+          scale_x_continuous(breaks = c(0, 2, 4, 6, 8, 10)) +
+          labs(title = "(c) Response of ozone (ppm) to a one-SD weather shock, with 95% bootstrap bands",
+               x = "Days after the shock", y = "ppm") + theme_minimal())
+
+  # (d) variance decomposition of ozone
+  fv <- vars::fevd(vm, n.ahead = 7)$ozone
+  cat("\n(d) Share of the ozone forecast-error variance explained by each shock:\n")
+  print(round(data.table(horizon = c(1, 3, 7), fv[c(1, 3, 7), , drop = FALSE]), 3))
+}
+```
+
+# PATCH 5E: The model ladder: equations, identification and the estimated model
+
+This section states every candidate model as an equation and checks, on the **training period**, which one the data support. Here $y_t$ is ozone and $\tilde y_t$ is ozone after removing the seasonal harmonics.
+
+| Model | Equation | Forecast of $y_{t+h}$ |
+|---|---|---|
+| Random walk (persistence) | $y_t = y_{t-1} + \varepsilon_t$ | $y_t$ |
+| Historical mean | $y_t = \mu + \varepsilon_t$ | $\bar y$ |
+| Seasonal | $y_t = \mu + S_t + \varepsilon_t$, $S_t = \sum_{k=1}^{3} [a_k \sin(2\pi k d_t/365.25) + b_k \cos(2\pi k d_t/365.25)]$ | $\hat\mu + \hat S_{t+h}$ |
+| MA(q) | $\tilde y_t = \mu + \varepsilon_t + \theta_1 \varepsilon_{t-1} + \dots + \theta_q \varepsilon_{t-q}$ | iterated; equals $\mu$ after $q$ days |
+| AR(1) (benchmark) | $y_{t+h} = c + \phi\, y_t + S_{t+h} + \varepsilon_{t+h}$ | direct regression |
+| ARMA(1,1) | $\tilde y_t = \mu + \phi(\tilde y_{t-1} - \mu) + \varepsilon_t + \theta \varepsilon_{t-1}$ | iterated (Kalman filter) |
+| **ARX (selected)** | $y_{t+h} = c + \phi\, y_t + \beta_1 T_t + \beta_2 D_t + \beta_3 H_t + S_{t+h} + \varepsilon_{t+h}$ | direct regression |
+| GARCH(1,1) (variance of the ARX error, Patch 8C) | $e_t = \sigma_t z_t$, $\sigma_t^2 = \omega + \alpha e_{t-1}^2 + \beta \sigma_{t-1}^2$ | interval $\hat y \pm 1.645\,\sigma_{t+1}$ |
+
+$T$ = temperature, $D$ = dew point, $H$ = relative humidity, all observed on the origin day $t$.
+
+**(a) Random walk or stationary?** ADF and KPSS on the adjusted series, and the AR(1) coefficient with its Dickey-Fuller $\tau$. **(b) AR or MA?** Sample ACF and PACF of the adjusted series against the ACF implied by the fitted AR(1), $\phi^k$. An MA(q) has an ACF that is zero after lag q; an AR(1) has a PACF that is zero after lag 1. **(c) In-sample fit** of AR(1), MA(1), MA(2), ARMA(1,1) and AR(2) with AIC, SIC and Ljung-Box on the residuals. **(d) The estimated equation** of the selected ARX at h = 1, fitted on all data known before the test period, with Newey-West standard errors.
+
+```{r}
+#| label: patch5e-model-ladder
+yadj <- na.omit(cal_tr$ozone_adj)
+
+# (a) random walk vs stationary
+ar1 <- lm(yadj[-1] ~ yadj[-length(yadj)])
+phi_hat <- coef(ar1)[2]; se_phi <- sqrt(vcov(ar1)[2, 2])
+tau <- (phi_hat - 1) / se_phi
+cat("(a) AR(1) on adjusted ozone (training): phi =", round(phi_hat, 3), "| se =", round(se_phi, 4),
+    "| DF tau = (phi - 1)/se =", round(tau, 1), "(5% critical value about -2.86)\n")
+if (has_tseries) cat("    ADF p =", signif(suppressWarnings(tseries::adf.test(yadj)$p.value), 3),
+                     "(H0 unit root) | KPSS p =", signif(suppressWarnings(tseries::kpss.test(yadj)$p.value), 3), "(H0 stationary)\n")
+cat("    A random walk needs phi = 1. Half-life of a shock with phi =", round(phi_hat, 2), ":",
+    round(log(0.5) / log(phi_hat), 2), "days.\n")
+
+# (b) AR or MA: sample ACF / PACF vs AR(1) implied ACF
+a  <- acf(yadj, lag.max = 7, plot = FALSE)$acf[-1]
+pa <- pacf(yadj, lag.max = 7, plot = FALSE)$acf
+band <- 1.96 / sqrt(length(yadj))
+idt <- data.table(lag = 1:7, ACF = a, AR1_implied_ACF = phi_hat^(1:7), PACF = as.numeric(pa),
+                  PACF_significant = abs(as.numeric(pa)) > band)
+cat("\n(b) Sample ACF and PACF of adjusted ozone (training); band = +/-", round(band, 3), "\n"); print(fmt(idt))
+
+# (c) in-sample comparison of ARMA-type models
+fits <- list(AR1 = c(1, 0), AR2 = c(2, 0), MA1 = c(0, 1), MA2 = c(0, 2), ARMA11 = c(1, 1))
+ins <- rbindlist(lapply(names(fits), function(m) {
+  od <- fits[[m]]; f <- arima(cal_tr$ozone_adj, order = c(od[1], 0, od[2]))
+  r <- na.omit(as.numeric(residuals(f)))
+  data.table(model = m, AIC = AIC(f), SIC = BIC(f), sigma = sqrt(f$sigma2),
+             LB10_resid_p = Box.test(r, lag = 10, type = "Ljung-Box", fitdf = sum(od))$p.value,
+             coefs = paste(names(coef(f)), round(coef(f), 3), sep = " = ", collapse = ", "))
+}))
+cat("\n(c) Training period, adjusted ozone: information criteria and residual Ljung-Box (H0: residuals are white noise)\n")
+print(fmt(ins[order(SIC)]))
+
+# (d) the estimated selected equation, h = 1, data known before the test period
+d1 <- make_design(cal, "ozone", XS_ALL, 1)
+d1 <- d1[date + 1 < TEST_START]; d1 <- d1[complete.cases(d1[, c("y", ARV, SEL_XS, HT), with = FALSE])]
+fit_arx <- lm(reformulate(c(ARV, SEL_XS, HT), "y"), data = d1)
+nw_se <- function(fit, L = 5) {
+  X <- model.matrix(fit); u <- resid(fit); n <- nrow(X); XtXi <- solve(crossprod(X)); g <- X * u
+  S <- crossprod(g) / n
+  for (k in 1:L) { G <- crossprod(g[(k + 1):n, , drop = FALSE], g[1:(n - k), , drop = FALSE]) / n; S <- S + (1 - k / (L + 1)) * (G + t(G)) }
+  sqrt(diag(XtXi %*% (n * S) %*% XtXi))
+}
+cf <- coef(fit_arx); se <- nw_se(fit_arx)
+eq <- data.table(term = names(cf), estimate = cf, NW_se = se, t = cf / se)
+cat("\n(d) Selected ARX, h = 1, estimated on", nrow(d1), "days before", format(TEST_START), "| R2 =",
+    round(summary(fit_arx)$r.squared, 3), "\n")
+print(fmt(eq))
+cat("\nEstimated equation (ppm; weather in deg F and %; seasonal terms not shown):\n")
+cat(sprintf("ozone(t+1) = %.4f + %.3f ozone(t) + %.5f temp(t) + %.5f dewpoint(t) + %.5f humidity(t) + season(t+1)\n",
+            cf[1], cf["o0"], cf["temperature"], cf["dewpoint"], cf["humidity"]))
+fit_ar <- lm(reformulate(c(ARV, HT), "y"), data = d1)
+cat(sprintf("Benchmark AR:  ozone(t+1) = %.4f + %.3f ozone(t) + season(t+1)\n", coef(fit_ar)[1], coef(fit_ar)["o0"]))
+cat("Ljung-Box (10 lags) on the in-sample ARX residuals: p =", signif(Box.test(resid(fit_arx), 10, type = "Ljung-Box")$p.value, 3), "\n")
+```
+
+# STEP 6: Final test (touched once)
+
+Evaluates the selected models on the test period with the expanding window, for horizons 1 to 7. Compared: persistence (random walk), historical mean, seasonal, the **AR benchmark**, **ARX** (AR plus the selected weather), **ARX_nl** (with squares and products), **combo** (average of AR and ARX) and the optional **random forest**. For each model it reports RMSE and MAE, RMSE relative to the AR and to persistence, the Diebold-Mariano p-value against the AR, and the Clark-West p-value for the nested ARX models.
+
+```{r}
+#| label: step6-final-test
+#| fig-width: 10
+#| fig-height: 5
+final_specs <- list(seasonal = HT, AR = c(ARV, HT), ARX = c(ARV, SEL_XS, HT),
+                    ARX_nl = c(ARV, SEL_XS, nl_names(SEL_XS), HT))
+rf_vars <- if (has_ranger) c(ARV, SEL_XS, HT) else NULL
+if (is.null(rf_vars)) cat("ranger not installed: random forest skipped (install.packages('ranger')).\n")
+
+test_preds <- list()
+for (h in HS) {
+  pr <- run_expanding(make_design(cal, "ozone", XS_ALL, h), final_specs, h, from = TEST_START, rf_vars = rf_vars)
+  pr[, combo := (AR + ARX) / 2]
+  test_preds[[as.character(h)]] <- pr
+}
+final_tab <- rbindlist(lapply(test_preds, evaluate))
+cat("Test origins per horizon:", paste(sapply(test_preds, nrow), collapse = ", "), "\n")
+
+cat("\n=== Test period: RMSE, MAE, relative RMSE and tests vs the AR benchmark ===\n")
+cat("vs_AR < 1 = more accurate than AR | DM_p: Diebold-Mariano (two-sided) | CW_p: Clark-West (nested ARX models only)\n")
+print(fmt(final_tab[order(h, RMSE)]))
+
+cat("\n=== RMSE relative to the AR (rows = model, columns = horizon) ===\n")
+print(fmt(dcast(final_tab, model ~ h, value.var = "vs_AR")))
+
+print(ggplot(final_tab[!model %in% c("AR", "persistence", "hist_mean")], aes(h, vs_AR, colour = model)) +
+        geom_hline(yintercept = 1, linetype = 2) + geom_line() + geom_point() + scale_x_continuous(breaks = HS) +
+        labs(title = "Test period: RMSE relative to the AR benchmark, by horizon", x = "Horizon (days)",
+             y = "RMSE / RMSE of AR", colour = NULL) + theme_minimal())
+
+p1 <- test_preds[["1"]]
+plt <- melt(p1[date >= max(date) - 365, .(date, actual = y, AR, ARX)], id.vars = "date")
+print(ggplot(plt, aes(date, value, colour = variable)) + geom_line(linewidth = 0.4) +
+        scale_colour_manual(values = c(actual = "black", AR = "steelblue", ARX = "red")) +
+        labs(title = "Last year of the test period: actual vs one-day-ahead forecasts", x = NULL, y = "Ozone (ppm)", colour = NULL) +
+        theme_minimal())
+```
+
+# PATCH 6E: Fan chart of the forecast path
+
+A picture of what the forecaster actually delivers. The forecast origin is the test day with the highest ozone (a day when an alert matters most). From that origin the direct ARX forecasts for h = 1, 2, 3, 5 and 7 days are joined into one path. The 50% and 90% bands at each horizon are the 25/75% and 5/95% quantiles of the **validation-period** ARX errors at that horizon, for the same season as the origin, so the bands use no test information. The band widens with the horizon, and the path moves back toward the seasonal level, as an AR(1) implies. The dots after the origin are the actual values, shown only for comparison.
+
+```{r}
+#| label: patch6e-fan-chart
+#| fig-width: 10
+#| fig-height: 5
+ok_dates <- Reduce(intersect, lapply(test_preds, function(x) as.character(x$date)))
+p1f <- test_preds[["1"]][as.character(date) %in% ok_dates]
+ORIGIN <- p1f[which.max(persistence), date]          # persistence column = ozone on the origin day
+in_season <- month(ORIGIN) %in% 4:10
+
+fan_q <- rbindlist(lapply(HS, function(h) {
+  v <- run_expanding(make_design(cal, "ozone", XS_ALL, h), final_specs[c("AR", "ARX")], h,
+                     from = VAL_START, to = TEST_START - h - 1)
+  e <- (v$y - v$ARX)[(month(v$date + h) %in% 4:10) == in_season]
+  data.table(h = h, q05 = quantile(e, 0.05, names = FALSE), q25 = quantile(e, 0.25, names = FALSE),
+             q75 = quantile(e, 0.75, names = FALSE), q95 = quantile(e, 0.95, names = FALSE))
+}))
+fan <- rbindlist(lapply(HS, function(h) {
+  tp <- test_preds[[as.character(h)]][date == ORIGIN]
+  data.table(h = h, target = ORIGIN + h, forecast = tp$ARX, AR = tp$AR, actual = tp$y)
+}))
+fan <- merge(fan, fan_q, by = "h")
+y0 <- p1f[date == ORIGIN, persistence]
+fan <- rbind(data.table(h = 0, target = ORIGIN, forecast = y0, AR = y0, actual = y0, q05 = 0, q25 = 0, q75 = 0, q95 = 0), fan)
+fan[, `:=`(lo90 = forecast + q05, lo50 = forecast + q25, hi50 = forecast + q75, hi90 = forecast + q95)]
+cat("Forecast origin:", format(ORIGIN), "| ozone on the origin day =", signif(y0, 3), "ppm |",
+    if (in_season) "bands from April-October validation errors" else "bands from November-March validation errors", "\n")
+print(fmt(fan[, .(h, target, forecast, lo90, hi90, actual, width90 = hi90 - lo90)]))
+
+hist_fan <- cal[date >= ORIGIN - 45 & date <= ORIGIN, .(date, ozone)]
+after <- cal[date > ORIGIN & date <= ORIGIN + 7, .(date, ozone)]
+print(ggplot() +
+        geom_ribbon(data = fan, aes(target, ymin = lo90, ymax = hi90), fill = "steelblue", alpha = 0.2) +
+        geom_ribbon(data = fan, aes(target, ymin = lo50, ymax = hi50), fill = "steelblue", alpha = 0.35) +
+        geom_line(data = hist_fan, aes(date, ozone), colour = "black") +
+        geom_line(data = fan, aes(target, forecast), colour = "steelblue", linewidth = 1) +
+        geom_point(data = after, aes(date, ozone), colour = "black", shape = 1, size = 2) +
+        geom_vline(xintercept = ORIGIN, linetype = 2) + geom_hline(yintercept = THR, linetype = 3, colour = "red") +
+        labs(title = paste("Fan chart: ARX forecasts from", format(ORIGIN), "with 50% and 90% bands (open dots = what happened)"),
+             x = NULL, y = "Ozone (ppm)") + theme_minimal())
+```
+
+# PATCH 6B: Combination weights estimated on the validation period
+
+Estimates the weight on the ARX forecast (the weight on the AR is one minus it) on the validation forecasts of 2021 to 2022, separately for each horizon, and freezes them for the test. Three schemes: **Bates-Granger** (inverse validation MSE), **regression** (least squares of `y - AR` on `ARX - AR`, no intercept, clipped to \[0, 1\]) and **shrinkage** (regression weight shrunk toward the equal weight 0.5, Stock-Watson style, with intensity `lambda = max(0, 1 - KAPPA * N / (n - h - N + 1))`, N = 2). Only the AR and the ARX are combined.
+
+```{r}
+#| label: patch6b-combination
+KAPPA <- 5            # shrinkage strength; larger = closer to equal weights
+comb_specs <- final_specs[c("AR", "ARX")]
+
+W_tab <- rbindlist(lapply(HS, function(h) {
+  v <- run_expanding(make_design(cal, "ozone", XS_ALL, h), comb_specs, h, from = VAL_START, to = TEST_START - h - 1)
+  e1 <- v$y - v$AR; e2 <- v$y - v$ARX; n <- nrow(v); N <- 2
+  w_bg  <- (1 / mean(e2^2)) / (1 / mean(e1^2) + 1 / mean(e2^2))
+  d <- v$ARX - v$AR; r <- v$y - v$AR
+  w_reg <- min(max(sum(d * r) / sum(d * d), 0), 1)
+  lam   <- max(0, 1 - KAPPA * N / (n - h - N + 1))
+  data.table(h = h, n_val = n, w_BG = w_bg, w_reg = w_reg, lambda = lam, w_shr = lam * w_reg + (1 - lam) * 0.5)
+}))
+cat("Weights on the ARX forecast, estimated on validation (2021-22) and frozen for the test:\n"); print(fmt(W_tab))
+
+for (hh in HS) {                                        # modifies test_preds in place
+  tp <- test_preds[[as.character(hh)]]
+  w  <- W_tab[h == hh]                                  # column h of W_tab vs the loop variable hh
+  tp[, combo_BG  := (1 - w$w_BG)  * AR + w$w_BG  * ARX]
+  tp[, combo_reg := (1 - w$w_reg) * AR + w$w_reg * ARX]
+  tp[, combo_shr := (1 - w$w_shr) * AR + w$w_shr * ARX]
+  test_preds[[as.character(hh)]] <- tp
+}
+cmb_cols <- c("AR", "ARX", "combo", "combo_BG", "combo_reg", "combo_shr")
+cmb_tab <- rbindlist(lapply(test_preds, function(tp) evaluate(tp[, c("date", "h", "y", "persistence", cmb_cols), with = FALSE])))
+cat("\nTest period: combinations vs the AR (vs_AR < 1 = better). 'combo' = equal weights.\n")
+print(fmt(cmb_tab[model %in% cmb_cols[-1], .(h, model, RMSE, vs_AR, DM_p, CW_p)][order(model, h)]))
+```
+
+# PATCH 6C: Unforecastability, Mincer-Zarnowitz, predictive R2 and Theil's U
+
+For each horizon and for the AR, ARX and equal-weight combination, on the test period. **(1)** HAC test that the mean error is zero (Newey-West, lag h-1). **(2)** Optimal h-step errors are an MA(h-1) process, so autocorrelations beyond lag h-1 should stay inside the +/-1.96/sqrt(n) band; the count outside is reported. **(3)** Ljung-Box at lag 10, meaningful **only at h = 1** (for h \> 1 the errors are autocorrelated by construction). **(4)** MSE should rise with the horizon. **(5)** Mincer-Zarnowitz regression `y = a + b * forecast` with a HAC Wald test of a = 0 and b = 1 (chi-square with 2 degrees of freedom). **(6)** Out-of-sample R2 `1 - MSE/MSE_benchmark` and Theil's U `RMSE/RMSE_benchmark` against the historical mean, the seasonal model and persistence (U against persistence is Theil's U2).
+
+```{r}
+#| label: patch6c-unforecastability
+hac_ols <- function(y, X, L) {                  # OLS with Newey-West (Bartlett) covariance of the coefficients
+  n <- length(y); XtXi <- solve(crossprod(X)); b <- as.numeric(XtXi %*% crossprod(X, y))
+  g <- X * as.numeric(y - X %*% b); S <- crossprod(g) / n
+  if (L > 0) for (k in 1:L) {
+    Gk <- crossprod(g[(k + 1):n, , drop = FALSE], g[1:(n - k), , drop = FALSE]) / n
+    S <- S + (1 - k / (L + 1)) * (Gk + t(Gk))
+  }
+  list(b = b, V = XtXi %*% (n * S) %*% XtXi, n = n)
+}
+mz_test <- function(y, f, h) {
+  r <- hac_ols(y, cbind(1, f), h - 1); d <- r$b - c(0, 1)
+  W <- as.numeric(t(d) %*% solve(r$V) %*% d)
+  c(a = r$b[1], b = r$b[2], p = pchisq(W, 2, lower.tail = FALSE))
+}
+acf_check <- function(e, h, L = 20) {
+  a <- acf(e, lag.max = L, plot = FALSE)$acf[-1]; lags <- h:L; band <- 1.96 / sqrt(length(e))
+  c(out = sum(abs(a[lags]) > band), checked = length(lags))
+}
+
+unf <- rbindlist(lapply(HS, function(h) {
+  tp <- test_preds[[as.character(h)]]
+  rbindlist(lapply(c("AR", "ARX", "combo"), function(m) {
+    y <- tp$y; f <- tp[[m]]; e <- y - f; n <- length(e); mse <- mean(e^2)
+    ac <- acf_check(e, h); mz <- mz_test(y, f, h)
+    bt <- nw_t(e, h - 1)
+    ms <- function(b) mean((y - tp[[b]])^2)
+    data.table(h = h, model = m, n = n, MSE = mse, bias = mean(e), bias_p = 2 * pt(-abs(bt), n - 1),
+               acf_outside = ac[["out"]], acf_checked = ac[["checked"]],
+               LB10_p = if (h == 1) Box.test(e, lag = 10, type = "Ljung-Box")$p.value else NA_real_,
+               MZ_a = mz[["a"]], MZ_b = mz[["b"]], MZ_p = mz[["p"]],
+               R2_vs_mean = 1 - mse / ms("hist_mean"), R2_vs_seasonal = 1 - mse / ms("seasonal"),
+               R2_vs_persist = 1 - mse / ms("persistence"),
+               U_mean = sqrt(mse / ms("hist_mean")), U_seasonal = sqrt(mse / ms("seasonal")),
+               U2_persist = sqrt(mse / ms("persistence")))
+  }))
+}))
+cat("Test period. bias_p: HAC test of zero mean error | acf_outside: autocorrelations beyond lag h-1 outside the band\n")
+cat("LB10_p only at h = 1 | MZ_p: Wald test of a = 0, b = 1 | R2 and U against three benchmarks\n")
+print(fmt(unf[order(model, h)]))
+cat("\nMSE by horizon (it should rise):\n")
+print(fmt(dcast(unf, model ~ h, value.var = "MSE")))
+print(unf[order(h), .(MSE_rises_with_h = all(diff(MSE) >= 0)), by = model])
+```
+
+# PATCH 6D: Forecast encompassing
+
+A forecast-encompassing test asks whether one forecast already contains all the useful information of another. In the regression form of the test (Chong and Hendry, 1986; Harvey, Leybourne and Newbold, 1998), the error of forecast A is regressed on the difference between forecast B and forecast A, `y - f_A = a + lambda * (f_B - f_A) + u`. If `lambda = 0`, A encompasses B and B adds nothing; `lambda` is also the optimal weight on B in a combination. The test is run both ways for the AR and the ARX on the test period, with Newey-West standard errors (lag h-1).
+
+```{r}
+#| label: patch6d-encompassing
+enc_test <- function(y, fa, fb, h) {
+  r <- hac_ols(y - fa, cbind(1, fb - fa), max(h - 1, 0)); t <- r$b[2] / sqrt(r$V[2, 2])
+  c(lambda = r$b[2], p = 2 * pnorm(-abs(t)))
+}
+enc <- rbindlist(lapply(HS, function(h) {
+  tp <- test_preds[[as.character(h)]]
+  a <- enc_test(tp$y, tp$AR, tp$ARX, h); b <- enc_test(tp$y, tp$ARX, tp$AR, h)
+  data.table(h = h, lambda_ARX = a[["lambda"]], p_AR_encompasses_ARX = a[["p"]],
+             lambda_AR = b[["lambda"]], p_ARX_encompasses_AR = b[["p"]])
+}))
+cat("Test period. lambda_ARX = weight on the ARX when added to the AR (H0: AR encompasses ARX);\n")
+cat("lambda_AR = weight on the AR when added to the ARX (H0: ARX encompasses AR).\n")
+print(fmt(enc))
+```
+
+# STEP 7: Structural breaks and stability
+
+Checks whether the one-day result depends on a particular period. **(a)** Bias and RMSE by year, which shows the 2023 to 2024 level shift. **(b)** Monthly ratio of ARX to AR accuracy. **(c)** The same test with 2020 (COVID) removed from the estimation sample. **(d)** Coefficients of the ARX estimated on three separate periods, as a stability diagnostic (not used to choose anything).
+
+```{r}
+#| label: step7-stability
+#| fig-width: 10
+#| fig-height: 5
+p1c <- copy(test_preds[["1"]])
+p1c[, `:=`(e_AR = y - AR, e_ARX = y - ARX, year = year(date), ym = format(date, "%Y-%m"))]
+
+cat("(a) By year, one day ahead: bias = mean error (actual - forecast)\n")
+print(fmt(p1c[, .(days = .N, mean_ozone = mean(y), bias_AR = mean(e_AR), bias_ARX = mean(e_ARX),
+                  RMSE_AR = sqrt(mean(e_AR^2)), RMSE_ARX = sqrt(mean(e_ARX^2))), by = year][
+          , ratio_ARX_AR := RMSE_ARX / RMSE_AR][]))
+
+mon <- p1c[, .(ratio = sqrt(mean(e_ARX^2)) / sqrt(mean(e_AR^2))), by = ym]
+print(ggplot(mon, aes(ym, ratio)) + geom_col(fill = "steelblue") + geom_hline(yintercept = 1, linetype = 2, colour = "red") +
+        labs(title = "(b) Monthly RMSE ratio ARX / AR, one day ahead (below the line = ARX better)", x = NULL, y = "ratio") +
+        theme_minimal() + theme(axis.text.x = element_text(angle = 90, vjust = 0.5, size = 6)))
+
+des1 <- make_design(cal, "ozone", XS_ALL, 1)
+alt  <- run_expanding(des1, final_specs[c("AR", "ARX")], 1, from = TEST_START, drop_train_years = 2020)
+cmp  <- rbind(evaluate(test_preds[["1"]][, .(date, h, y, persistence, AR, ARX)])[model %in% c("AR", "ARX")][, sample := "all years"],
+              evaluate(alt[, .(date, h, y, persistence, AR, ARX)])[model %in% c("AR", "ARX")][, sample := "excluding 2020 from estimation"])
+cat("\n(c) Effect of removing 2020 from the estimation sample (h = 1)\n"); print(fmt(cmp[, .(sample, model, RMSE, vs_AR, DM_p, CW_p)]))
+
+z1 <- des1[complete.cases(des1[, c("y", final_specs$ARX), with = FALSE])]
+periods <- list(`2016-2019` = c("2016-03-01", "2019-12-31"), `2021-2022` = c("2021-01-01", "2022-12-31"),
+                `2023+` = c(as.character(TEST_START), as.character(SAMPLE_END)))
+coef_tab <- rbindlist(lapply(names(periods), function(nm) {
+  r <- as.Date(periods[[nm]]); x <- z1[date >= r[1] & date <= r[2]]
+  cf <- summary(lm(reformulate(final_specs$ARX, "y"), data = x))$coefficients
+  data.table(period = nm, n = nrow(x), term = rownames(cf), est = cf[, 1])
+}))
+cat("\n(d) ARX coefficients by period (h = 1; seasonal terms omitted)\n")
+print(fmt(dcast(coef_tab[term %in% c(ARV, SEL_XS)], term ~ period, value.var = "est")))
+```
+
+# PATCH 7B: Structural-break tests
+
+Diagnostics only (nothing is chosen with them, so using the full sample is allowed). The ozone series is seasonally adjusted with harmonics. **(a)** Yearly mean of the adjusted series. **(b)** Level-shift test at a known date (`BREAK_DATE`, 2023), with an AR(1) term and Newey-West errors. **(c)** Sup-Wald test for one unknown mean shift (15% trimming, HAC lag 10), with the date of the maximum. The critical values are those of Andrews (1993; corrected in Andrews, 2003) for one restriction and 15% trimming, as tabulated for the QLR statistic in Stock and Watson's textbook. **(d)** Cumulative sum of the one-day AR forecast errors over the test period (a persistent drift is a level shift; this is descriptive, not a formal test).
+
+```{r}
+#| label: patch7b-break-tests
+#| fig-width: 10
+#| fig-height: 5
+if (!exists("BREAK_DATE")) BREAK_DATE <- TEST_START
+sfit <- lm(reformulate(harm, "ozone"), data = cal)
+z <- cal[!is.na(ozone), .(date, ozone)][, adj := resid(sfit)]
+
+cat("(a) Mean of the seasonally adjusted ozone by year (ppm):\n")
+print(fmt(z[, .(days = .N, mean_adj = mean(adj)), by = .(year = year(date))]))
+
+# (b) known break date, controlling for AR(1)
+zb <- copy(z); zb[, `:=`(lag1 = shift(adj), step = as.integer(date >= BREAK_DATE))]; zb <- na.omit(zb)
+rb <- hac_ols(zb$adj, cbind(1, zb$lag1, zb$step), 10)
+tb <- rb$b[3] / sqrt(rb$V[3, 3])
+cat("\n(b) Level shift from", format(BREAK_DATE), ": estimate =", signif(rb$b[3], 3), "ppm | HAC t =", signif(tb, 3),
+    "| p =", signif(2 * pnorm(-abs(tb)), 3), "\n")
+
+# (c) sup-Wald for one unknown mean shift
+n <- nrow(z); cand <- seq(ceiling(0.15 * n), floor(0.85 * n), by = 7)
+Wk <- sapply(cand, function(k) {
+  r <- hac_ols(z$adj, cbind(1, as.numeric(seq_len(n) > k)), 10); r$b[2]^2 / r$V[2, 2]
+})
+cat("(c) Sup-Wald =", signif(max(Wk), 4), "at", format(z$date[cand[which.max(Wk)]]),
+    "| critical values (Andrews 2003, 15% trimming, 1 restriction): 10% 7.12, 5% 8.68, 1% 12.16\n")
+print(ggplot(data.table(date = z$date[cand], W = Wk), aes(date, W)) + geom_line(colour = "steelblue") +
+        geom_hline(yintercept = c(7.12, 8.68), linetype = 2, colour = "red") +
+        labs(title = "(c) Wald statistic for a mean shift at each candidate date (red: approx. 10% and 5% critical values)",
+             x = NULL, y = "Wald") + theme_minimal())
+
+# (d) cumulative one-day AR errors in the test period
+p1 <- test_preds[["1"]][order(date)]
+print(ggplot(data.table(date = p1$date, AR = cumsum(p1$y - p1$AR), ARX = cumsum(p1$y - p1$ARX)) |>
+               melt(id.vars = "date"), aes(date, value, colour = variable)) + geom_line() +
+        labs(title = "(d) Cumulative one-day forecast error (actual - forecast), test period: drift = level shift",
+             x = NULL, y = "ppm (cumulative)", colour = NULL) + theme_minimal())
+```
+
+# STEP 8: Interval forecasts and exceedance probabilities
+
+Uses the **highest monitor each day** (closer to the regulatory definition) as the target. The 90% prediction intervals are calibrated on the **out-of-sample errors of the validation period**, separately for April to October and November to March, then applied to the test period and checked for coverage. The exceedance probability (above 0.070 ppm) comes from logistic models estimated before the test period, and is scored with AUC, the Brier score, hits and false alarms, and calibration.
+
+```{r}
+#| label: step8-intervals-exceedance
+#| fig-width: 10
+#| fig-height: 5
+
+des_max <- make_design(cal, "ozone_max", XS_ALL, 1)
+sp2 <- final_specs[c("AR", "ARX")]
+
+val <- run_expanding(
+  des_max, sp2, 1,
+  from = VAL_START,
+  to = TEST_START - 2
+)
+
+tst <- run_expanding(
+  des_max, sp2, 1,
+  from = TEST_START
+)
+
+cat("Test, highest monitor, one day ahead:\n")
+print(fmt(
+  evaluate(tst)[model %in% c("persistence", "AR", "ARX")][
+    , .(model, n, RMSE, MAE, vs_AR, DM_p, CW_p)
+  ]
+))
+
+# ---- Prediction intervals ----
+
+season_of <- function(d) {
+  fifelse(month(d) %in% 4:10, "Apr-Oct", "Nov-Mar")
+}
+
+interval_eval <- function(model) {
+  e <- data.table(
+    season = season_of(val$date),
+    e = val$y - val[[model]]
+  )
+  
+  q <- e[, .(
+    lo = quantile(e, 0.05, names = FALSE),
+    hi = quantile(e, 0.95, names = FALSE)
+  ), by = season]
+  
+  p <- merge(
+    data.table(
+      date = tst$date,
+      y = tst$y,
+      fit = tst[[model]],
+      season = season_of(tst$date)
+    ),
+    q,
+    by = "season"
+  )
+  
+  p[, `:=`(
+    L = fit + lo,
+    U = fit + hi
+  )]
+  
+  p[order(date)]
+}
+
+ia <- interval_eval("AR")
+ib <- interval_eval("ARX")
+
+cov_tab <- rbind(
+  ia[, .(
+    model = "AR",
+    days = .N,
+    coverage = mean(y >= L & y <= U),
+    width = mean(U - L)
+  ), by = season],
+  
+  ib[, .(
+    model = "ARX",
+    days = .N,
+    coverage = mean(y >= L & y <= U),
+    width = mean(U - L)
+  ), by = season]
+)
+
+cat("\n90% intervals calibrated on validation errors, evaluated on test (target coverage 0.90):\n")
+print(fmt(cov_tab[order(season, model)]))
+
+print(
+  ggplot(ib, aes(date)) +
+    geom_ribbon(
+      aes(ymin = L, ymax = U),
+      fill = "steelblue", alpha = 0.25
+    ) +
+    geom_line(aes(y = y), colour = "black", linewidth = 0.3) +
+    geom_hline(yintercept = THR, linetype = 2, colour = "red") +
+    labs(
+      title = "Test period: 90% interval (ARX) and actual daily maximum across monitors",
+      x = NULL,
+      y = "ppm"
+    ) +
+    theme_minimal()
+)
+
+# ---- Exceedance probability (logit, estimated before the test period) ----
+
+zz <- des_max[
+  complete.cases(des_max[, c("y", final_specs$ARX), with = FALSE])
+]
+
+zz[, ev := as.integer(y > THR)]
+
+trg <- zz[date + 1 < TEST_START]
+teg <- zz[date >= TEST_START]
+
+cat(
+  "\nExceedance days (>", THR, "ppm): training",
+  sum(trg$ev), "of", nrow(trg),
+  "| test", sum(teg$ev), "of", nrow(teg), "\n"
+)
+
+if (sum(trg$ev) >= 20 && sum(teg$ev) >= 10) {
+  
+  # Logistic models
+  g <- list(
+    seasonal = glm(
+      reformulate(HT, "ev"),
+      family = binomial,
+      data = trg
+    ),
+    AR = glm(
+      reformulate(c(ARV, HT), "ev"),
+      family = binomial,
+      data = trg
+    ),
+    ARX = glm(
+      reformulate(c(ARV, SEL_XS, HT), "ev"),
+      family = binomial,
+      data = trg
+    )
+  )
+  
+  # Predicted probabilities
+  q <- lapply(g, predict, newdata = teg, type = "response")
+  
+  # AUC
+  auc <- function(s, e) {
+    n1 <- sum(e)
+    n0 <- sum(1 - e)
+    
+    (
+      sum(rank(s)[e == 1]) -
+        n1 * (n1 + 1) / 2
+    ) / (n1 * n0)
+  }
+  
+  # Brier score
+  brier <- function(p, e) mean((p - e)^2)
+  
+  b0 <- brier(
+    rep(mean(trg$ev), nrow(teg)),
+    teg$ev
+  )
+  
+  cat(
+    "\nExceedance probability, test period (AUC 0.5 = no skill; Brier skill vs climatology):\n"
+  )
+  
+  print(fmt(
+    data.table(
+      model = names(q),
+      AUC = sapply(q, auc, e = teg$ev),
+      Brier = sapply(q, brier, e = teg$ev),
+      Brier_skill = 1 -
+        sapply(q, brier, e = teg$ev) / b0
+    )
+  ))
+  
+  # Alert performance at different probability thresholds
+  alert_tbl <- function(p, name) {
+    rbindlist(lapply(c(0.1, 0.2, 0.3, 0.5), function(t) {
+      
+      a <- p >= t
+      hit <- sum(a & teg$ev == 1)
+      
+      data.table(
+        model = name,
+        prob_threshold = t,
+        alerts = sum(a),
+        hits = hit,
+        missed = sum(teg$ev) - hit,
+        false_alarms = sum(a) - hit,
+        POD = round(hit / sum(teg$ev), 2),
+        FAR = if (sum(a) > 0)
+          round((sum(a) - hit) / sum(a), 2)
+        else NA_real_
+      )
+    }))
+  }
+  
+  cat(
+    "\nAlerts when predicted probability >= threshold (POD = share of exceedances caught; FAR = share of alerts that were false):\n"
+  )
+  
+  print(
+    rbind(
+      alert_tbl(q$AR, "AR"),
+      alert_tbl(q$ARX, "ARX")
+    )
+  )
+  
+  # ---- CORRECTED: Calibration of ARX probabilities ----
+  
+  teg[, ARX_prob := q$ARX]
+  
+  teg[, bin := cut(
+    ARX_prob,
+    breaks = c(-Inf, 0.05, 0.10, 0.20, 0.40, Inf),
+    labels = c("0-5%", "5-10%", "10-20%", "20-40%", ">40%"),
+    include.lowest = TRUE
+  )]
+  
+  calibration <- teg[
+    ,
+    .(
+      days = .N,
+      mean_pred = mean(ARX_prob),
+      observed = mean(ev)
+    ),
+    by = bin
+  ][order(bin)]
+  
+  cat("\nCalibration of the ARX probabilities:\n")
+  print(fmt(calibration))
+  
+} else {
+  cat(
+    "Too few exceedance days: lower THR (for example 0.065) and rerun this chunk.\n"
+  )
+}
+```
+
+# PATCH 8B: ARCH diagnostics and interval-forecast tests
+
+Needs `ia`, `ib` and `tst` from Step 8. **(a)** ARCH-LM test (regression of the squared error on its own q lags, statistic n R2, chi-square with q degrees of freedom) and Ljung-Box on the squared errors, applied to the **out-of-sample** one-day errors of the AR and ARX (average of monitors), not to in-sample residuals. No GARCH model is fitted. Ozone variance is seasonal, so a rejection can reflect seasonal heteroskedasticity, which is why the intervals of Step 8 are calibrated by season. **(b)** Christoffersen tests for the 90% intervals of the highest monitor: unconditional coverage (hit rate equals 10% outside), independence (a miss today does not make a miss tomorrow more likely) and the joint conditional-coverage test. Only pairs of consecutive calendar days are used for independence. **(c)** Interval score (Gneiting-Raftery, alpha = 0.10, lower is better).
+
+```{r}
+#| label: patch8b-arch-interval-tests
+arch_lm <- function(e, q = 5) {
+  e2 <- e^2; X <- embed(e2, q + 1); r2 <- summary(lm(X[, 1] ~ X[, -1, drop = FALSE]))$r.squared
+  stat <- nrow(X) * r2; c(stat = stat, p = pchisq(stat, q, lower.tail = FALSE))
+}
+p1 <- test_preds[["1"]][order(date)]
+arch_tab <- rbindlist(lapply(c("AR", "ARX"), function(m) {
+  e <- p1$y - p1[[m]]; a <- arch_lm(e, 5)
+  data.table(model = m, n = length(e), ARCH_LM5 = a[["stat"]], ARCH_p = a[["p"]],
+             LB10_sq_p = Box.test(e^2, lag = 10, type = "Ljung-Box")$p.value)
+}))
+cat("(a) Heteroskedasticity of the out-of-sample one-day errors (H0: no ARCH / no autocorrelation in e^2):\n")
+print(fmt(arch_tab))
+
+christoffersen <- function(hit, dates, alpha = 0.10) {      # hit = 1 when the actual value is OUTSIDE the interval
+  ll <- function(p, x1, x0) { o <- 0; if (x1 > 0) o <- o + x1 * log(p); if (x0 > 0) o <- o + x0 * log(1 - p); o }
+  n <- length(hit); n1 <- sum(hit); n0 <- n - n1; pih <- n1 / n
+  LR_uc <- -2 * (ll(alpha, n1, n0) - ll(pih, n1, n0))
+  keep <- which(diff(as.integer(dates)) == 1); a <- hit[keep]; b <- hit[keep + 1]
+  n00 <- sum(a == 0 & b == 0); n01 <- sum(a == 0 & b == 1); n10 <- sum(a == 1 & b == 0); n11 <- sum(a == 1 & b == 1)
+  p01 <- n01 / (n00 + n01); p11 <- n11 / (n10 + n11); p1 <- (n01 + n11) / (n00 + n01 + n10 + n11)
+  LR_ind <- -2 * (ll(p1, n01 + n11, n00 + n10) - ll(p01, n01, n00) - ll(p11, n11, n10))
+  c(n = n, miss_rate = pih, LR_uc_p = pchisq(LR_uc, 1, lower.tail = FALSE),
+    LR_ind_p = pchisq(LR_ind, 1, lower.tail = FALSE), LR_cc_p = pchisq(LR_uc + LR_ind, 2, lower.tail = FALSE),
+    n_pairs = length(keep))
+}
+iscore <- function(d, alpha = 0.10) mean((d$U - d$L) + (2 / alpha) * pmax(d$L - d$y, 0) + (2 / alpha) * pmax(d$y - d$U, 0))
+
+ct <- rbindlist(lapply(c("AR", "ARX"), function(m) {
+  d <- if (m == "AR") ia else ib
+  rbindlist(lapply(c("all", "Apr-Oct", "Nov-Mar"), function(s) {
+    x <- if (s == "all") d else d[season == s]; x <- x[order(date)]
+    r <- christoffersen(as.integer(x$y < x$L | x$y > x$U), x$date)
+    as.data.table(c(list(model = m, season = s), as.list(r), list(interval_score = iscore(x))))
+  }))
+}))
+cat("\n(b)(c) Highest-monitor 90% intervals, test period (target miss rate 0.10):\n")
+cat("LR_uc_p: coverage | LR_ind_p: independence of misses | LR_cc_p: joint | interval_score: lower is better\n")
+print(fmt(ct))
+```
+
+# PATCH 8C: GARCH(1,1) for the forecast-error variance
+
+Patch 8B shows that the squared one-day errors are autocorrelated (ARCH effects). Here a GARCH(1,1) is fitted by maximum likelihood (normal errors) to the **validation-period one-day errors** of the ARX for the highest monitor:
+$e_t = \mu + \sigma_t z_t$, $\sigma_t^2 = \omega + \alpha (e_{t-1}-\mu)^2 + \beta \sigma_{t-1}^2$.
+The parameters are frozen and the recursion is run forward through the test period, so $\sigma_{t+1}^2$ uses only errors known at the forecast origin. The GARCH interval is $\hat y + \mu \pm 1.645\,\sigma_{t+1}$. It is compared with the seasonal empirical interval of Step 8 on coverage, Christoffersen tests and the interval score. Days are taken in order; the few gaps in the calendar are ignored in the recursion.
+
+```{r}
+#| label: patch8c-garch
+garch_nll <- function(par, e) {
+  mu <- par[1]; w <- exp(par[2]); a <- plogis(par[3]); b <- (1 - a) * plogis(par[4])   # a + b < 1
+  u <- e - mu; n <- length(u); s2 <- numeric(n); s2[1] <- var(u)
+  for (t in 2:n) s2[t] <- w + a * u[t - 1]^2 + b * s2[t - 1]
+  0.5 * sum(log(2 * pi) + log(s2) + u^2 / s2)
+}
+garch_fit <- function(e) {
+  v <- var(e); st <- c(mean(e), log(v * 0.1), qlogis(0.1), qlogis(0.8 / 0.9))
+  o <- optim(st, garch_nll, e = e, method = "BFGS", control = list(maxit = 2000))
+  a <- plogis(o$par[3]); b <- (1 - a) * plogis(o$par[4])
+  list(mu = o$par[1], omega = exp(o$par[2]), alpha = a, beta = b, nll = o$value, n = length(e))
+}
+garch_path <- function(g, e, s2_0) {
+  u <- e - g$mu; n <- length(u); s2 <- numeric(n); s2[1] <- s2_0
+  for (t in 2:n) s2[t] <- g$omega + g$alpha * u[t - 1]^2 + g$beta * s2[t - 1]
+  s2
+}
+
+ev_val <- val$y - val$ARX                                        # validation one-day errors (highest monitor)
+g <- garch_fit(ev_val)
+nll0 <- 0.5 * sum(log(2 * pi) + log(var(ev_val)) + (ev_val - mean(ev_val))^2 / var(ev_val) * (length(ev_val) - 1) / length(ev_val))
+LR <- 2 * (nll0 - g$nll)
+pers <- g$alpha + g$beta
+cat("GARCH(1,1) on validation ARX errors (n =", g$n, "):\n")
+cat(sprintf("  mu = %.5f | omega = %.3e | alpha = %.3f | beta = %.3f | alpha + beta = %.3f\n", g$mu, g$omega, g$alpha, g$beta, pers))
+cat(sprintf("  long-run SD = %.4f ppm | half-life of a variance shock = %.1f days\n", sqrt(g$omega / (1 - pers)), log(0.5) / log(pers)))
+cat(sprintf("  LR test vs constant variance: LR = %.1f, p = %.3g (chi-square, 2 df)\n", LR, pchisq(LR, 2, lower.tail = FALSE)))
+
+# forward recursion through validation + test with frozen parameters (no look-ahead)
+e_all <- c(ev_val, tst$y - tst$ARX)
+s2_all <- garch_path(g, e_all, var(ev_val))
+s2_tst <- s2_all[(length(ev_val) + 1):length(e_all)]
+ig <- data.table(date = tst$date, y = tst$y, fit = tst$ARX, season = season_of(tst$date))
+ig[, `:=`(L = fit + g$mu - 1.645 * sqrt(s2_tst), U = fit + g$mu + 1.645 * sqrt(s2_tst))]
+
+cmp_int <- rbindlist(lapply(list(seasonal_empirical = ib, GARCH = ig), function(d) {
+  d <- d[order(date)]
+  r <- christoffersen(as.integer(d$y < d$L | d$y > d$U), d$date)
+  data.table(coverage = mean(d$y >= d$L & d$y <= d$U), width = mean(d$U - d$L),
+             LR_uc_p = r[["LR_uc_p"]], LR_ind_p = r[["LR_ind_p"]], LR_cc_p = r[["LR_cc_p"]], interval_score = iscore(d))
+}), idcol = "interval")
+cat("\nTest period, highest monitor, 90% intervals (ARX point forecast):\n"); print(fmt(cmp_int))
+cat("\nCoverage by season:\n")
+print(fmt(rbind(ib[, .(interval = "seasonal_empirical", coverage = mean(y >= L & y <= U), width = mean(U - L)), by = season],
+                ig[, .(interval = "GARCH", coverage = mean(y >= L & y <= U), width = mean(U - L)), by = season])[order(season, interval)]))
+```
+
+# PATCH 8D: Pairwise tests: the selected ARX against every other model
+
+The ARX is the model we chose. Here it is compared with **every other model we considered, one pair at a time**, on the same test days: ARX vs random walk (persistence), ARX vs historical mean, ARX vs seasonal, ARX vs AR, ARX vs MA(1), ARX vs MA(2), ARX vs ARMA(1,1), ARX vs ARMA(2,1), ARX vs ARX_nl, ARX vs random forest, ARX vs the simple combination (average of AR and ARX) and ARX vs the three combinations estimated in Patch 6B (Bates-Granger, regression and shrinkage weights). For each pair and each horizon the table gives the RMSE of both models, the ratio RMSE(ARX) / RMSE(rival) (below 1 = ARX more accurate), the Diebold-Mariano statistic on the squared-error loss difference (positive = ARX more accurate; Newey-West variance with lag h - 1) and its two-sided p-value. When one model is nested in the other, the Clark-West p-value is also reported (H1: the larger model is more accurate). Each pair uses only the days on which both forecasts exist.
+
+A GARCH(1,1) does not change the point forecast; it only changes the width of the interval. So ARX vs ARX + GARCH is compared on the **90% interval forecasts** (Patch 8C), with a Diebold-Mariano test on the daily interval score.
+
+```{r}
+#| label: patch8d-pairwise
+#| fig-width: 10
+#| fig-height: 5
+NESTED_IN_ARX <- c("hist_mean", "seasonal", "AR")      # rivals that are special cases of the ARX
+pair_rows <- list()
+for (hh in HS) {
+  pr <- copy(test_preds[[as.character(hh)]])
+  w  <- dcast(arma_test[h == hh], date ~ model, value.var = "f")
+  pr <- merge(pr, w, by = "date", all.x = TRUE)
+  rivals <- setdiff(names(pr), c("date", "h", "y", "ARX"))
+  for (m in rivals) {
+    d <- pr[!is.na(pr[[m]]) & !is.na(ARX)]
+    e_x <- d$y - d$ARX; e_m <- d$y - d[[m]]
+    cw <- if (m %in% NESTED_IN_ARX) cw_p(d$y, d[[m]], d$ARX, hh) else            # H1: ARX better
+          if (m == "ARX_nl")        cw_p(d$y, d$ARX, d[[m]], hh) else NA_real_    # H1: ARX_nl better
+    pair_rows[[length(pair_rows) + 1]] <- data.table(
+      h = hh, pair = paste("ARX vs", m), rival = m, n = nrow(d),
+      RMSE_ARX = sqrt(mean(e_x^2)), RMSE_rival = sqrt(mean(e_m^2)),
+      ratio = sqrt(mean(e_x^2)) / sqrt(mean(e_m^2)),
+      DM_stat = nw_t(e_m^2 - e_x^2, hh - 1), DM_p = dm_p(e_m, e_x, hh), CW_p = cw)
+  }
+}
+pairs <- rbindlist(pair_rows)
+pairs[, verdict := fifelse(is.na(DM_p), "identical forecasts", fifelse(DM_p < 0.05 & ratio < 1, "ARX better",
+                   fifelse(DM_p < 0.05 & ratio > 1, "rival better", "no significant difference")))]
+ord <- c("persistence", "hist_mean", "seasonal", "AR", "MA1", "MA2", "ARMA11", "ARMA21", "ARX_nl", "rf", "combo", "combo_BG", "combo_reg", "combo_shr")
+pairs[, rival := factor(rival, levels = intersect(ord, unique(rival)))]
+
+cat("=== One day ahead (h = 1): the selected ARX against each rival ===\n")
+cat("ratio = RMSE(ARX) / RMSE(rival), below 1 = ARX better | DM_stat > 0 = ARX better | CW_p only for nested pairs\n")
+print(fmt(pairs[h == 1][order(rival), .(pair, n, RMSE_ARX, RMSE_rival, ratio, DM_stat, DM_p, CW_p, verdict)]))
+
+cat("\n=== RMSE ratio ARX / rival by horizon (rows = rival, columns = h) ===\n")
+print(fmt(dcast(pairs, rival ~ h, value.var = "ratio")))
+cat("\n=== DM p-value by horizon ===\n")
+print(fmt(dcast(pairs, rival ~ h, value.var = "DM_p")))
+cat("\n=== Verdict at the 5% level by horizon ===\n")
+print(dcast(pairs, rival ~ h, value.var = "verdict"))
+cat("\nNumber of horizons (out of", length(HS), ") where the ARX is significantly better / worse:\n")
+print(pairs[, .(ARX_better = sum(verdict == "ARX better"), rival_better = sum(verdict == "rival better"),
+                no_difference = sum(verdict %in% c("no significant difference", "identical forecasts"))), by = rival][order(rival)])
+
+print(ggplot(pairs, aes(h, ratio, colour = rival)) + geom_hline(yintercept = 1, linetype = 2) +
+        geom_line() + geom_point(aes(shape = DM_p < 0.05), size = 2.2) +
+        scale_shape_manual(values = c(`TRUE` = 16, `FALSE` = 1), labels = c(`TRUE` = "DM p < 0.05", `FALSE` = "not significant")) +
+        scale_x_continuous(breaks = HS) +
+        labs(title = "Pairwise tests: RMSE of the selected ARX relative to each rival (below 1 = ARX better)",
+             x = "Horizon (days)", y = "RMSE(ARX) / RMSE(rival)", colour = "rival", shape = NULL) + theme_minimal())
+
+# ARX vs ARX + GARCH: same point forecast, different interval -> compare the daily interval score
+is_day <- function(y, L, U, a = 0.10) (U - L) + (2 / a) * pmax(L - y, 0) + (2 / a) * pmax(y - U, 0)
+gb <- merge(ib[, .(date, y, L_b = L, U_b = U)], ig[, .(date, L_g = L, U_g = U)], by = "date")
+loss_b <- is_day(gb$y, gb$L_b, gb$U_b); loss_g <- is_day(gb$y, gb$L_g, gb$U_g)
+t_is <- nw_t(loss_g - loss_b, 0)
+cat("\n=== ARX (seasonal empirical interval) vs ARX + GARCH(1,1) interval, h = 1, 90% intervals ===\n")
+print(fmt(data.table(pair = "ARX vs ARX + GARCH", n = nrow(gb),
+                     IS_ARX = mean(loss_b), IS_GARCH = mean(loss_g), ratio = mean(loss_b) / mean(loss_g),
+                     DM_stat = t_is, DM_p = 2 * pt(-abs(t_is), df = nrow(gb) - 1))))
+cat("Interval score: lower is better. DM_stat > 0 = the ARX interval without GARCH is better.\n")
+```
+
+# STEP 9: Value of weather forecasts (extension)
+
+The weather in the models above is observed **up to the forecast origin**. The gain from knowing the weather **on the target day** is the real prize. **(a)** Upper bound: forecasts with perfect target-day weather (not available in practice, labeled as an upper bound, with DM and CW tests). **(b)** Break-even: random error is added to the target-day weather, in units of the size of its typical anomaly, to find how accurate a weather forecast must be to beat the AR. Part (b) is a sensitivity analysis using a single estimation window before the test period.
+
+```{r}
+#| label: step9-weather-forecast
+#| fig-width: 10
+#| fig-height: 5
+tg <- paste0(SEL_XS, "_tgt")
+orc_specs <- list(AR = c(ARV, HT), ARX = c(ARV, SEL_XS, HT),
+                  ARX_oracle = c(ARV, tg, HT), oracle_only = c(tg, HT))
+orc <- rbindlist(lapply(c(1, 2, 3, 5, 7), function(h)
+  evaluate(run_expanding(make_design(cal, "ozone", XS_ALL, h), orc_specs, h, from = TEST_START))))
+cat("(a) Upper bound with perfect target-day weather (vs_AR < 1 = better than AR)\n")
+print(fmt(dcast(orc[model %in% c("ARX", "ARX_oracle", "oracle_only")], h ~ model, value.var = "vs_AR")))
+print(fmt(orc[model %in% c("ARX_oracle", "oracle_only"), .(h, model, vs_AR, DM_p, CW_p)]))
+
+noise_curve <- function(h, ks = c(0, 0.25, 0.5, 1, 1.5, 2), R = 30) {
+  set.seed(1)
+  des <- make_design(cal, "ozone", XS_ALL, h)
+  z   <- des[complete.cases(des[, c("y", ARV, tg, HT), with = FALSE])]
+  tr  <- z[date + h < TEST_START]; te <- z[date >= TEST_START]
+  f_ar <- lm(reformulate(c(ARV, HT), "y"), data = tr)
+  f_w  <- lm(reformulate(c(ARV, tg, HT), "y"), data = tr)                  # trained on true weather
+  rm_ar <- sqrt(mean((te$y - predict(f_ar, te))^2))
+  sds <- sapply(tg, function(v) sd(resid(lm(reformulate(HT, v), data = tr))))   # typical anomaly size
+  if (h == 1) { cat("\nAnomaly SD of the target-day weather (1 noise unit = this size):\n"); print(round(sds, 2)) }
+  rbindlist(lapply(ks, function(k) {
+    r <- replicate(R, { tn <- copy(te); for (v in tg) tn[, (v) := get(v) + rnorm(.N, 0, k * sds[[v]])]
+                        sqrt(mean((te$y - predict(f_w, tn))^2)) / rm_ar })
+    data.table(h = h, noise = k, vs_AR = mean(r))
+  }))
+}
+nz <- rbindlist(lapply(c(1, 2, 3), noise_curve))
+cat("\n(b) RMSE relative to AR by weather-forecast error (noise = share of the anomaly SD)\n")
+print(fmt(dcast(nz, noise ~ h, value.var = "vs_AR")))
+be <- nz[, .(break_even_noise = suppressWarnings(tryCatch(approx(vs_AR, noise, xout = 1, ties = mean)$y, error = function(e) NA_real_))), by = h]
+cat("\nBreak-even error (NA = still better than the AR at the largest error tested):\n"); print(fmt(be))
+print(ggplot(nz, aes(noise, vs_AR, colour = factor(h))) + geom_hline(yintercept = 1, linetype = 2) + geom_line() + geom_point() +
+        labs(title = "Gain from a noisy target-day weather forecast", x = "Forecast error (share of anomaly SD)",
+             y = "RMSE / RMSE of AR", colour = "Horizon") + theme_minimal())
+```
+
+# STEP 10: Summary of results
+
+Prints the key tables for the report from the objects above, and records the software versions.
+
+```{r}
+#| label: step10-summary
+cat("Selected specification: AR(", SEL_P, ") + ", paste(SEL_XS, collapse = ", "), "\n", sep = "")
+cat("Periods: training <", format(VAL_START), "| validation <", format(TEST_START), "| test", format(TEST_START), "to", format(SAMPLE_END), "\n")
+cat("\nMain result (RMSE relative to AR; DM and CW p-values):\n")
+print(fmt(final_tab[model %in% c("ARX", "ARX_nl", "combo", if (has_ranger) "rf"), .(h, model, vs_AR, DM_p, CW_p)][order(model, h)]))
+cat("\nBenchmarks (RMSE relative to AR):\n")
+print(fmt(final_tab[model %in% c("persistence", "hist_mean", "seasonal"), .(h, model, vs_AR, DM_p)][order(model, h)]))
+sessionInfo()
+```
+
+# STEP 10 (continued): results of the patches
+
+Collects the main numbers from the patch sections in one place.
+
+```{r}
+#| label: step10-additions
+cat("\nCombination weights (frozen from validation):\n"); print(fmt(W_tab))
+cat("\nCombinations (test):\n"); print(fmt(cmb_tab[model %in% cmb_cols[-1], .(h, model, vs_AR, DM_p, CW_p)][order(model, h)]))
+cat("\nUnforecastability and MZ (test):\n"); print(fmt(unf[, .(h, model, bias_p, acf_outside, LB10_p, MZ_p, R2_vs_mean, U2_persist)][order(model, h)]))
+cat("\nTrend / ARMA alternatives:\n"); print(fmt(det_all[model %in% c("AR_trend", "AR_shift"), .(period, h, model, vs_AR, DM_p)]))
+print(fmt(arma_tab[model %in% names(ORDERS), .(period, h, model, vs_AR, DM_p)]))
+cat("\nForecast encompassing (test):\n"); print(fmt(enc))
+if (exists("gc")) { cat("\nGranger causality (training VAR):\n"); print(fmt(gc)) }
+```
+
+
+# STEP 11: Figures and table used in the report
+
+Produces exactly the four figures and Table 1 of the report from the objects created above. The files are written to `../1_Report/img/` when the project folder structure is present (otherwise to `report_outputs/`).
+
+```{r}
+#| label: step11-report-outputs
+#| fig-width: 9
+#| fig-height: 4.5
+OUT <- if (dir.exists("../1_Report/img")) "../1_Report/img" else "report_outputs"
+dir.create(OUT, showWarnings = FALSE, recursive = TRUE)
+theme_rep <- theme_minimal(base_size = 13)
+save_fig <- function(p, name, w, h) {
+  ggsave(file.path(OUT, name), p, width = w, height = h, dpi = 200, bg = "white"); print(p)
+}
+
+# Figure 1: the ozone series with the three periods
+f1 <- ggplot(oz_daily[`Date Local` >= SAMPLE_START & `Date Local` <= SAMPLE_END], aes(`Date Local`, ozone)) +
+  geom_line(linewidth = 0.2, colour = "steelblue") +
+  geom_vline(xintercept = c(VAL_START, TEST_START), linetype = 2, colour = "red") +
+  geom_hline(yintercept = THR, linetype = 3) +
+  labs(x = NULL, y = "Ozone (ppm)") + theme_rep
+save_fig(f1, "ozone_timeseries.png", 9, 4)
+
+# Figure 2: ACF and PACF of seasonally adjusted ozone (training), with the AR(1)-implied ACF
+f2d <- rbind(data.table(panel = "Sample ACF", lag = idt$lag, value = idt$ACF),
+             data.table(panel = "PACF", lag = idt$lag, value = idt$PACF))
+f2d[, panel := factor(panel, levels = c("Sample ACF", "PACF"))]
+cur <- data.table(panel = factor("Sample ACF", levels = levels(f2d$panel)), lag = idt$lag, value = idt$AR1_implied_ACF)
+f2 <- ggplot(f2d, aes(lag, value)) + geom_col(fill = "steelblue", width = 0.6) +
+  geom_line(data = cur, colour = "darkorange", linewidth = 1) + geom_point(data = cur, colour = "darkorange", size = 2) +
+  geom_hline(yintercept = c(-band, band), linetype = 2, colour = "grey50") + geom_hline(yintercept = 0) +
+  facet_wrap(~ panel) + scale_x_continuous(breaks = 1:7) + labs(x = "Lag (days)", y = NULL) + theme_rep
+save_fig(f2, "acf_pacf.png", 9, 4)
+
+# Figure 3: impulse responses of ozone to weather shocks (VAR, training)
+if (exists("irt")) {
+  lab <- c(temperature = "Temperature", dewpoint = "Dew point", humidity = "Humidity")
+  f3 <- ggplot(irt, aes(day, irf)) + geom_ribbon(aes(ymin = lo, ymax = hi), fill = "steelblue", alpha = 0.25) +
+    geom_line(colour = "steelblue", linewidth = 0.8) + geom_hline(yintercept = 0, linetype = 2) +
+    facet_wrap(~ impulse, nrow = 1, labeller = as_labeller(lab)) + scale_x_continuous(breaks = c(0, 2, 4, 6, 8, 10)) +
+    labs(x = "Days after the shock", y = "Ozone (ppm)") + theme_rep
+  save_fig(f3, "var_irf.png", 10, 4)
+}
+
+# Figure 4: fan chart from the highest-ozone day of the test period (ppb)
+f4 <- ggplot() +
+  geom_ribbon(data = fan, aes(target, ymin = 1000 * lo90, ymax = 1000 * hi90), fill = "steelblue", alpha = 0.2) +
+  geom_ribbon(data = fan, aes(target, ymin = 1000 * lo50, ymax = 1000 * hi50), fill = "steelblue", alpha = 0.35) +
+  geom_line(data = hist_fan, aes(date, 1000 * ozone), colour = "black") +
+  geom_line(data = fan, aes(target, 1000 * forecast), colour = "steelblue", linewidth = 1) +
+  geom_point(data = fan[h > 0], aes(target, 1000 * forecast), colour = "steelblue", size = 2) +
+  geom_point(data = after, aes(date, 1000 * ozone), shape = 21, fill = "white", size = 2.5) +
+  geom_vline(xintercept = ORIGIN, linetype = 2) + geom_hline(yintercept = 1000 * THR, linetype = 3, colour = "darkorange") +
+  labs(x = NULL, y = "Ozone (ppb)") + theme_rep
+save_fig(f4, "fan_chart.png", 9, 4.5)
+
+# Table 1: test-period RMSE relative to the AR (h = 1, 3, 7) and DM p-value of the ARX against each model (h = 1)
+names_t1 <- c(ARX = "ARX (selected)", AR = "AR(1) benchmark", persistence = "Random walk", hist_mean = "Historical mean",
+              seasonal = "Seasonal", MA1 = "MA(1)", ARMA11 = "ARMA(1,1)", ARX_nl = "Nonlinear ARX", rf = "Random forest")
+t1 <- rbind(final_tab[model %in% names(names_t1) & h %in% c(1, 3, 7), .(model, h, vs_AR)],
+            arma_tab[grepl("^test", period) & model %in% c("MA1", "ARMA11") & h == 1, .(model, h, vs_AR)])
+t1 <- dcast(t1, model ~ h, value.var = "vs_AR")
+setnames(t1, c("1", "3", "7"), c("h1", "h3", "h7"), skip_absent = TRUE)
+t1 <- merge(t1, pairs[h == 1, .(model = as.character(rival), DM_p_vs_ARX_h1 = DM_p)], by = "model", all.x = TRUE)
+t1 <- t1[match(names(names_t1), model)][!is.na(model)][, model := names_t1[model]]
+fwrite(t1, file.path(OUT, "table1_test_accuracy.csv"))
+cat("Table 1 (also saved as", file.path(OUT, "table1_test_accuracy.csv"), "):\n"); print(fmt(t1))
+cat("AR(1) one-day RMSE (ppm):", signif(final_tab[model == "AR" & h == 1, RMSE], 3), "\n")
+cat("Combination relative RMSE, h = 1:\n"); print(fmt(cmb_tab[h == 1 & model %in% cmb_cols[-1], .(model, vs_AR)]))
+```
+
+# Replication notes
+
+- Run order: render this document from top to bottom (Steps 0 to 11). Steps 3 and 5 use no test-period data, and the test period is used once in Step 6.
+- Packages: `data.table`, `ggplot2`, `tseries`, `ranger`, `vars`.
+- Data: EPA AQS daily summary files (https://aqs.epa.gov/aqsweb/airdata/download_files.html#Daily). The download dates of the files used in the report are recorded in the README.
